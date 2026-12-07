@@ -14,8 +14,8 @@ tests are authoritative for the exact files written; where this
 manifest and an installer disagree, the installer wins. Known
 differences: the seed task is `mix soot.seed [--demo]` (called
 `mix soot.seed --demo` when this was written), it leaves the demo
-devices `:unprovisioned` rather than `:operational`, and its
-`--simulator` flag does not insert telemetry (§8).
+devices `:bootstrapped` with enrollment material on disk rather than
+`:operational`, and there is no `--simulator` (§8).
 
 ## 1. Purpose
 
@@ -417,8 +417,8 @@ If `--example`:
   `weather_enabled: true, weather_interval_s: 60, label: "lab-#{i}"`.
 - Print the demo URL + admin credentials clearly.
 
-The simulator path (`--simulator`) still inserts fake telemetry but
-now targets `outdoor_temperature` (oscillating sine wave around 18°C
+The simulator path (`--simulator`, not built) would insert fake
+telemetry into `outdoor_temperature` (oscillating sine wave around 18°C
 with humidity 40-70%) so the admin's telemetry panel has moving data.
 
 ## 9. Idempotency contract

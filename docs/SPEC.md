@@ -180,7 +180,7 @@ defmodule MyApp.Device.Shadow do
 end
 ```
 
-**Compile target:** EMQX authorization rules and rule-engine definitions (applied to a running broker through its REST API with `mix soot.broker.push_emqx`) and Mosquitto ACL files (rendered to disk). `ash_mqtt`'s README describes the exact EMQX output.
+**Compile target:** EMQX authorization rules (an `acl.conf`, loaded into a running broker's `file` authorization source with `mix soot.broker.push_emqx`) and Mosquitto ACL files (rendered to disk). `ash_mqtt`'s README describes the exact EMQX output.
 
 **ACL generation:** Resource policies → topic ACLs. A policy that filters by tenant becomes a topic-level ACL keyed on the cert's tenant SAN.
 

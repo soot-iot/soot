@@ -7,10 +7,61 @@ project adheres to semantic versioning.
 
 ## [Unreleased]
 
+Nothing has been released since 0.1.0; the package is used from GitHub
+`main`. `mix soot.new`, the 0.1.0 project generator, is gone: projects
+are created with `mix igniter.new ... --install soot` (`mix
+soot.install`).
+
+### Added
+- `mix soot.install`, the composing igniter installer. On top of the
+  per-library installers it generates an example MQTT shadow resource
+  (`--example`, default on), writes broker and ClickHouse settings and
+  an HTTPS listener that asks for a client certificate into
+  `config/runtime.exs` (devices reach `/enroll`, `/ingest` and
+  `/.well-known/soot/contract` there, default port 4443), and turns
+  the generated `User` into an admin-only actor (`:role`, `:tenant_id`,
+  `:register_admin`, registration disabled).
+- `mix soot.seed`: default tenant (linked to its issuing CA) and admin
+  user; with `--demo` a batch of devices, each `:bootstrapped` with a
+  bootstrap certificate and a single-use enrollment token written to
+  `priv/pki/devices/<serial>/`.
+- `mix soot.broker.push_emqx`: loads the rendered EMQX rules into a
+  running broker through `AshMqtt.BrokerConfig.EMQX.Api`.
+- `mix soot.gen.phoenix_test`: a `phoenix_test` suite for a generated
+  project; it now also sets `config :phoenix_test, endpoint:`.
+- `--backend-user` on `mix soot.broker.gen_config`.
+- The integration test (`scripts/integration_e2e.sh`,
+  `.github/workflows/integration.yml`): the README Quickstart against
+  real Postgres, ClickHouse and EMQX / Mosquitto; the device runtime
+  enrolling, fetching the contract and uploading Arrow telemetry that
+  is read back from ClickHouse (`scripts/e2e_device.exs`); the
+  generated ACL enforced by the broker; a Nerves firmware build.
+- `docs/POLICY-SPEC.md`.
+
 ### Changed
+- Elixir `~> 1.18`; developed and tested on Elixir 1.20.5 / OTP 29.1.3.
+  Dependencies are on their current lines (Ash 3.39, igniter 0.9).
+- `mix soot.broker.gen_config` writes `emqx_acl.conf` (EMQX
+  authorization rules) instead of `emqx.json`, following `ash_mqtt`.
+  Both ACLs are deny-by-default and bind the username to the tenant
+  and the client id to the device.
+- The Quickstart needs `--install gettext@1.0.2,soot@...` (`cinder`
+  requires `gettext ~> 1.0.0`); the `db_connection@2.9.0` pin is no
+  longer needed and now breaks dependency resolution.
+- `mix soot.install` passes `--example` only to the Soot installers
+  (it used to make `ash.install` plant Ash's helpdesk example) and
+  `--auth-strategy` only to the authentication installers; it no
+  longer runs the seed itself, because the database does not exist
+  yet at that point; and it runs `ash_postgres.install` on a fresh
+  `phx.new` project instead of skipping it.
+- The generated magic-link sign-in action is rewritten to the `:read`
+  form whatever `ash_authentication` generated inside it.
+- `mix soot.seed` writes to the resource modules registered under
+  `config :soot_core` / `config :ash_pki` (the Postgres-backed ones in
+  an installed project) and fails loudly when a row cannot be created.
 - The design documents moved from the repository root to `docs/`
   (`docs/SPEC.md`, `docs/POLICY-SPEC.md`, `docs/GENERATOR-SPEC.md`, …),
-  with an index in `docs/README.md`. Each one now states what is
+  with an index in `docs/README.md`. Each one states what is
   implemented and what is planned.
 - The specs describe device telemetry as built: numeric data is stored
   on the device in Mobius, aggregated there, and uploaded as Arrow IPC
@@ -18,46 +69,15 @@ project adheres to semantic versioning.
   `soot_device`. The backend reaches ClickHouse through the `:ch`
   driver only. Workflow monitors (planned) keep their sliding windows
   in plain process memory.
+- The integration test brokers require authentication and deny by
+  default; the workflow runs on every push and pull request.
 
 ### Removed
+- `mix soot.new` and its templates.
+- `mix soot.seed --simulator`, which only printed log lines.
+- The `req` dependency (the EMQX push uses `ash_mqtt`'s client).
 - `QUALITY-REVIEW.md` and `PROBLEMS.md`: their findings are fixed or
   recorded in the relevant spec's status notes.
-
-### Added
-- `lib/<app>.ex` template emitted by `mix soot.new` (the moduledoc
-  already promised this; now it actually ships).
-- `.tool-versions` template emitted by `mix soot.new`.
-- `optional?: true` flag on `@libraries` entries; `extensions_loaded?/0`
-  skips optional entries (today, just `ash_jwt`).
-- `--module` value validation in `mix soot.new` (rejects names that
-  aren't a valid Elixir module).
-- Integration tests for the broker task's `--mosquitto-template`
-  missing-file path, the `--ca-file`/`--cert-file`/`--key-file`
-  template substitution, and a parse-check on the rendered
-  `mix.exs` template.
-
-### Changed
-- `mix soot.new`'s generated `mix.exs` now uses `path: "../<dep>"`
-  for every framework library (was hex requirements that don't
-  exist on hex yet — `mix deps.get` failed immediately).
-- `mix soot.broker.gen_config` raises a clear error if
-  `--mosquitto-template` points at a non-existent file (was a
-  silent partial-output skip).
-- `mix soot.broker.gen_config`'s `load_module/1` raises a friendly
-  message on `:nofile` instead of the bare `Code.ensure_loaded!/1`
-  ArgumentError.
-- `mix soot.broker.gen_config` runs `loadpaths` + `compile` instead
-  of `app.start` (mirrors ash_mqtt's gen.* tasks; doesn't boot the
-  operator's full supervision tree to render config).
-- `mix soot.new` raises the friendly "Usage:" message on
-  options-only invocations (was MatchError).
-- `consolidate_protocols` is now `Mix.env() == :prod` (was
-  `!= :test`).
-
-### Fixed
-- Generator README step 6 now mentions editing `application.ex`
-  before `mix run --no-halt` (template's children list is
-  intentionally commented out).
 
 ## [0.1.0] - 2026-04-26
 

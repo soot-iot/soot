@@ -6,7 +6,7 @@ admin pages (§6) are built in `soot` (`mix soot.install`) and
 `soot_admin` (`mix soot_admin.install`); the per-library READMEs and
 `GENERATOR-SPEC.md` are authoritative for the exact files. Not built:
 `--split-endpoints` (§5), `SootAdmin.Catalog` and DaisyUI detection
-(§6), a telemetry-inserting `--simulator` (§7). The seed task is
+(§6), a telemetry simulator (§7). The seed task is
 `mix soot.seed [--demo]`; this document's original name for it was
 `mix soot.seed --demo`. `mix soot.new` (§8) has been removed as planned.
 **Audience:** Library implementers picking up Phase 6 (and the generator
@@ -468,7 +468,7 @@ framework hands off to the operator's UX.
 
 ## 7. Demo Seed (`mix soot.seed --demo`)
 
-**Status:** implemented as `mix soot.seed` in the `soot` package (not generated into the project), with different contents from the list below: it creates a `default` tenant and an admin user who signs in by magic link (no password), and with `--demo` a `DEMO-` serial scheme, a batch of 5 unprovisioned devices with shadow desired state, and registers the generated telemetry streams. It does not create a segment, and `--simulator` only logs. See the task's moduledoc.
+**Status:** implemented as `mix soot.seed` in the `soot` package (not generated into the project), with different contents from the list below: it creates a `default` tenant and an admin user who signs in by magic link (no password), and with `--demo` a `DEMO-` serial scheme and a batch of 5 devices with shadow desired state, each `:bootstrapped` with a bootstrap certificate and an enrollment token written to `priv/pki/devices/<serial>/`. It does not create a stream or a segment, and there is no simulator. See the task's moduledoc.
 
 A separate mix task that the operator
 can run after `mix ash.setup` to make the freshly-installed admin app
@@ -482,9 +482,9 @@ non-empty:
 - Create a `Telemetry.Stream` named `vibration` with three float fields
   and a `MergeTree` table.
 - Create a `Segment` named `vibration_p95_hourly`.
-- Optionally (`--simulator`) start a small `Task` that pretends to be
-  enrolled devices pushing telemetry every few seconds, so the admin's
-  Telemetry tab has data to display.
+- Optionally (`--simulator`, not built) start a small `Task` that
+  pretends to be enrolled devices pushing telemetry every few seconds,
+  so the admin's Telemetry tab has data to display.
 
 The demo seed is documented as "for development only — do not run in
 production." The installer adds it to `priv/repo/seeds.exs` only when
@@ -530,10 +530,11 @@ These tests are slow but high-signal. They run on every PR to the
 library; failures gate merges.
 
 The umbrella test runs the full bootstrap (`igniter.new` →
-`soot.install` → `ash.setup` → `mix soot.seed --demo --simulator` →
+`soot.install` → `ash.setup` → `mix soot.seed --demo` →
 `mix phx.server` background task → curl `/admin` and assert the
 sign-in page renders) as a single golden-path test in CI. This is the
-"would the README copy-paste actually work?" test.
+"would the README copy-paste actually work?" test. It is implemented
+as `scripts/integration_e2e.sh` (see `INTEGRATION-SPEC.md`).
 
 ## 10. Phase Plan
 

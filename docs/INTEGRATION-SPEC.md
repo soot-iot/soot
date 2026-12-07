@@ -1,13 +1,28 @@
 # Soot — Integration Test Specification
 
-**Status:** Partly implemented. The workflow exists as
+**Status:** Partly implemented. The workflow is
 `.github/workflows/integration.yml` driving
-`scripts/integration_e2e.sh` in the `soot` repository, with EMQX and
-Mosquitto legs; those two files are authoritative for what actually
-runs and what is asserted. The gaps in §8 have been closed except
-where noted there. Sections describing the QEMU-booted device as the
-driver of every assertion (§4.8) describe the target; check the
-script for how much of it runs in CI today.
+`scripts/integration_e2e.sh` in the `soot` repository, with an EMQX
+and a Mosquitto job; the README's "Integration test" section lists
+what each stage proves, and the script is authoritative.
+
+Implemented: the Quickstart from an empty directory against real
+Postgres, ClickHouse and broker; the generated backend's own tests;
+the device runtime (`soot_device_protocol`, run on the CI host by
+`scripts/e2e_device.exs`) enrolling over mutual TLS, verifying the
+contract bundle, uploading an immediate and a Mobius-backed batch
+stream as Arrow, and the rows read back from ClickHouse; the generated
+broker ACL loaded into the real broker (`mix soot.broker.push_emqx`
+for EMQX) and checked for what it allows and denies; the device
+Quickstart and a `qemu_aarch64` firmware build.
+
+Planned (this document describes them as the target): a QEMU-booted
+device as the driver of the assertions (§4.8; the firmware is built
+but not booted), devices connecting to the broker with their
+certificates (the brokers in the test authenticate test users by
+password), and the shadow, command and contract-refresh assertions of
+§5 over MQTT. The commands in §4 are the original sketch; the script
+has the ones that run.
 **Audience:** Implementers landing the end-to-end CI job for the Soot
 framework. Read alongside `UI-SPEC.md` (installer contract) and
 `GENERATOR-SPEC.md` (per-installer file manifest); this document
@@ -208,7 +223,7 @@ patches `mix.exs` post-generation. (Open question §10.)
     clickhouse-client --host localhost --user soot --password soot \
       --database telemetry --multiquery \
       < priv/migrations/clickhouse/V0001__telemetry.sql
-    mix soot.broker.gen_config --out priv/broker        # render emqx.json + mosquitto.acl
+    mix soot.broker.gen_config --out priv/broker        # render emqx_acl.conf + mosquitto.acl
     mix soot.contracts.build --out priv/contracts       # signed bundle
     mix soot.seed --demo                                  # tenant + 25-device batch + admin user + telemetry stream
 - name: Push EMQX trust bundle + ACLs
@@ -220,9 +235,9 @@ patches `mix.exs` post-generation. (Open question §10.)
          -d @/tmp/soot_e2e/priv/broker/emqx_acl.json
 ```
 
-(EMQX trust-bundle push is a real concern; the install task may need a
-new `mix soot.broker.push_emqx --url ... --api-key ...` task that
-wraps these REST calls. See gap §8.)
+(As built: `mix soot.broker.push_emqx --url ... --api-key ...` loads
+the authorization rules into EMQX's `file` source. It does not touch
+the listener's trust bundle; that is planned.)
 
 ### 4.5 Start backend
 
