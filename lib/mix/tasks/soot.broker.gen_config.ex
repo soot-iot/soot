@@ -3,35 +3,65 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
 
   @moduledoc """
   Runs `ash_mqtt`'s broker config generators for Mosquitto and EMQX in
-  one command.
+  one command, for devices that authenticate with the certificate
+  enrollment gave them.
 
       mix soot.broker.gen_config \\
             --out priv/broker \\
             --resource MyApp.Devices.DeviceShadow \\
+            --resource MyApp.Devices.DeviceCommands \\
             [--backend-user backend] \\
+            [--identity certificate|credentials] [--omit-unenforceable] \\
             [--mosquitto-only | --emqx-only] \\
             [--mosquitto-template priv/templates/mosquitto.conf.eex \\
              --ca-file priv/pki/trust_bundle.pem \\
              --cert-file priv/pki/server_chain.pem \\
-             --key-file priv/pki/server_key.pem]
+             --key-file priv/pki/server_key.pem \\
+             --acl-file priv/broker/mosquitto.acl \\
+             --password-file priv/broker/mosquitto.passwd \\
+             --backend-listener "1883 127.0.0.1"]
 
   Written to `--out`:
 
     * `mosquitto.acl`: the ACL file (`AshMqtt.BrokerConfig.Mosquitto`).
-    * `mosquitto.conf`: a listener config rendered from the bundled
-      template: TLS on 8883 that requires a client certificate from
-      the PKI, and the ACL file above. `--ca-file` / `--cert-file` /
-      `--key-file` point it at the material from `mix ash_pki.init`.
+    * `mosquitto.conf` (with `--identity certificate` only): the
+      configuration that ACL needs, rendered from the bundled
+      template. A TLS listener on 8883 for devices that requires a
+      certificate from the PKI and takes the username from its common
+      name, and a listener for the backend with a password file.
+      `--ca-file` / `--cert-file` / `--key-file` point it at the
+      material from `mix ash_pki.init`, `--acl-file` and
+      `--password-file` at where the broker finds those two files
+      (default: in `--out`). All paths are as the broker sees them.
     * `emqx_acl.conf`: EMQX authorization rules
       (`AshMqtt.BrokerConfig.EMQX`). Mount it as EMQX's `etc/acl.conf`
       or load it into a running broker with `mix soot.broker.push_emqx`.
 
-  Both ACLs give a client only the topics the resources declare, bound
-  to its own username (tenant) and client id (device), and nothing
-  else. Whether a client can claim somebody else's is up to the
-  broker's authentication: see "MQTT identity" in the `soot_core`
-  README (EMQX can bind them to the certificate; Mosquitto cannot). `--backend-user` (repeatable) names a username that may use
-  every topic; the backend's own MQTT connection needs one.
+  Both ACLs give a client only the topics the resources declare for
+  its own tenant and device, and nothing else. `--backend-user`
+  (repeatable) names a username that may use every topic; the
+  backend's own MQTT connection needs one.
+
+  ## `--identity`
+
+  What the rules take as the device's identity
+  (`AshMqtt.BrokerConfig`):
+
+    * `certificate` (the default here): the device id is the common
+      name of the client certificate, which is what enrollment issues
+      (subject `/O=<tenant id>/CN=<device id>`).
+      On **EMQX** the tenant is the username, and the broker has to be
+      set up to ask the backend whether username and client id belong
+      to the certificate: `mix ash_mqtt.gen.emqx_auth` /
+      `mix ash_mqtt.push.emqx_auth` with the backend's `/broker/auth`.
+      On **Mosquitto** the tenant cannot be bound: a device reaches
+      the topics that carry its own device id, under any tenant
+      segment. Declarations that depend on the tenant alone
+      (`:tenant_isolated`) cannot be enforced there and make the task
+      fail unless `--omit-unenforceable` leaves them out.
+    * `credentials`: username is the tenant, client id the device, as
+      the client states them. Only for brokers whose authentication
+      vouches for both by other means; no `mosquitto.conf` is written.
 
   Pass `--mosquitto-only` or `--emqx-only` to render just one set.
   """
@@ -42,12 +72,17 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
     out: :string,
     resource: [:string, :keep],
     backend_user: [:string, :keep],
+    identity: :string,
+    omit_unenforceable: :boolean,
     mosquitto_only: :boolean,
     emqx_only: :boolean,
     mosquitto_template: :string,
     ca_file: :string,
     cert_file: :string,
     key_file: :string,
+    acl_file: :string,
+    password_file: :string,
+    backend_listener: :string,
     persistence_dir: :string
   ]
 
@@ -70,12 +105,30 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
     end
 
     only = mode(opts)
-    render_opts = [backend_users: Keyword.get_values(opts, :backend_user)]
+    identity = identity(opts)
+
+    render_opts = [
+      backend_users: Keyword.get_values(opts, :backend_user),
+      identity: identity,
+      unenforceable: if(opts[:omit_unenforceable], do: :omit, else: :raise)
+    ]
 
     File.mkdir_p!(out)
 
-    if only in [:both, :mosquitto], do: render_mosquitto(resources, out, render_opts, opts)
-    if only in [:both, :emqx], do: render_emqx(resources, out, render_opts)
+    try do
+      if only in [:both, :mosquitto], do: render_mosquitto(resources, out, render_opts, opts)
+      if only in [:both, :emqx], do: render_emqx(resources, out, render_opts)
+    rescue
+      e in ArgumentError -> Mix.raise(Exception.message(e))
+    end
+  end
+
+  defp identity(opts) do
+    case Keyword.get(opts, :identity, "certificate") do
+      "certificate" -> :certificate
+      "credentials" -> :credentials
+      other -> Mix.raise("--identity must be certificate or credentials, got: #{other}")
+    end
   end
 
   defp mode(opts) do
@@ -92,8 +145,14 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
     File.write!(acl_path, AshMqtt.BrokerConfig.Mosquitto.render(resources, render_opts))
     Mix.shell().info("    wrote #{acl_path}")
 
-    {:ok, conf_path} = render_mosquitto_conf(out, acl_path, opts)
-    Mix.shell().info("    wrote #{conf_path}")
+    if render_opts[:identity] == :certificate do
+      {:ok, conf_path} = render_mosquitto_conf(out, acl_path, opts)
+      Mix.shell().info("    wrote #{conf_path}")
+    else
+      Mix.shell().info(
+        "    no mosquitto.conf: the bundled configuration is for --identity certificate"
+      )
+    end
   end
 
   defp render_mosquitto_conf(out, acl_path, opts) do
@@ -107,8 +166,15 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
       ca_file: Keyword.get(opts, :ca_file, "priv/pki/trust_bundle.pem"),
       cert_file: Keyword.get(opts, :cert_file, "priv/pki/server_chain.pem"),
       key_file: Keyword.get(opts, :key_file, "priv/pki/server_key.pem"),
-      acl_file: acl_path,
-      persistence_dir: Keyword.get(opts, :persistence_dir, "priv/broker/mosquitto-data")
+      acl_file: Keyword.get(opts, :acl_file, acl_path),
+      password_file: Keyword.get(opts, :password_file, Path.join(out, "mosquitto.passwd")),
+      backend_listener: Keyword.get(opts, :backend_listener, "1883 127.0.0.1"),
+      # Mosquitto wants the directory with its trailing slash.
+      persistence_dir:
+        String.trim_trailing(
+          Keyword.get(opts, :persistence_dir, "priv/broker/mosquitto-data"),
+          "/"
+        ) <> "/"
     ]
 
     conf = EEx.eval_file(template_path, bindings)
@@ -142,7 +208,8 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
 
   defp render_emqx(resources, out, render_opts) do
     acl_path = Path.join(out, "emqx_acl.conf")
-    File.write!(acl_path, AshMqtt.BrokerConfig.EMQX.render(resources, render_opts))
+    emqx_opts = Keyword.take(render_opts, [:backend_users, :identity])
+    File.write!(acl_path, AshMqtt.BrokerConfig.EMQX.render(resources, emqx_opts))
     Mix.shell().info("    wrote #{acl_path}")
   end
 

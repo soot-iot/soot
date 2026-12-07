@@ -21,42 +21,86 @@ defmodule Soot.MixTasksTest do
   end
 
   describe "mix soot.broker.gen_config" do
-    test "writes both files by default" do
+    @shadow "Soot.Test.Fixtures.Shadow"
+    @commands "Soot.Test.Fixtures.Commands"
+
+    defp gen_config(out, args) do
+      capture_io(fn -> Mix.Tasks.Soot.Broker.GenConfig.run(["--out", out] ++ args) end)
+    end
+
+    defp settings(path) do
+      path
+      |> File.read!()
+      |> String.split("\n")
+      |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
+    end
+
+    test "writes the three files, bound to the device certificate by default" do
       out = Path.join(@tmp, "broker")
+      gen_config(out, ["--resource", @shadow, "--resource", @commands])
 
-      capture_io(fn ->
-        Mix.Tasks.Soot.Broker.GenConfig.run([
-          "--out",
-          out,
-          "--resource",
-          "Soot.Test.Fixtures.Device"
-        ])
-      end)
+      mosquitto = File.read!(Path.join(out, "mosquitto.acl"))
+      assert mosquitto =~ "pattern write tenants/+/devices/%u/shadow/reported"
+      assert mosquitto =~ "pattern read tenants/+/devices/%u/cmd/ping"
+      assert mosquitto =~ "pattern write tenants/+/devices/%u/cmd/ping/reply/+"
+      refute mosquitto =~ "%c"
 
-      assert File.exists?(Path.join(out, "mosquitto.acl"))
       assert File.exists?(Path.join(out, "mosquitto.conf"))
 
-      assert File.read!(Path.join(out, "mosquitto.acl")) =~
-               "pattern write tenants/%u/devices/+/up"
-
       emqx = File.read!(Path.join(out, "emqx_acl.conf"))
-      assert emqx =~ ~s|{allow, all, publish, ["tenants/${username}/devices/+/up"]}.|
+
+      assert emqx =~
+               ~s|{allow, all, publish, ["tenants/${username}/devices/${cert_common_name}/shadow/reported"]}.|
+
+      assert emqx =~
+               ~s|{allow, all, subscribe, ["tenants/${username}/devices/${cert_common_name}/cmd/ping"]}.|
+
       assert emqx =~ "{deny, all}."
       refute emqx =~ ~s|{allow, {username,|
     end
 
+    test "--identity credentials binds username and client id and writes no mosquitto.conf" do
+      out = Path.join(@tmp, "broker_credentials")
+
+      output =
+        gen_config(out, ["--identity", "credentials", "--resource", "Soot.Test.Fixtures.Device"])
+
+      assert File.read!(Path.join(out, "mosquitto.acl")) =~
+               "pattern write tenants/%u/devices/+/up"
+
+      assert File.read!(Path.join(out, "emqx_acl.conf")) =~
+               ~s|{allow, all, publish, ["tenants/${username}/devices/+/up"]}.|
+
+      refute File.exists?(Path.join(out, "mosquitto.conf"))
+      assert output =~ "no mosquitto.conf"
+    end
+
+    test "rejects an unknown --identity" do
+      assert_raise Mix.Error, ~r/--identity must be/, fn ->
+        gen_config(Path.join(@tmp, "z"), ["--identity", "psk", "--resource", @shadow])
+      end
+    end
+
+    test "a tenant-wide declaration cannot be bound to a certificate on Mosquitto" do
+      out = Path.join(@tmp, "broker_unenforceable")
+
+      assert_raise Mix.Error, ~r/Mosquitto cannot enforce/, fn ->
+        gen_config(out, ["--resource", "Soot.Test.Fixtures.Device"])
+      end
+
+      gen_config(out, ["--omit-unenforceable", "--resource", "Soot.Test.Fixtures.Device"])
+      refute File.read!(Path.join(out, "mosquitto.acl")) =~ ~r/^pattern .*\/up$/m
+
+      # EMQX binds the tenant to the username, which its authenticator checks.
+      gen_config(out, ["--emqx-only", "--resource", "Soot.Test.Fixtures.Device"])
+
+      assert File.read!(Path.join(out, "emqx_acl.conf")) =~
+               ~s|{allow, all, publish, ["tenants/${username}/devices/+/up"]}.|
+    end
+
     test "--mosquitto-only skips emqx_acl.conf" do
       out = Path.join(@tmp, "broker_mosq")
-
-      capture_io(fn ->
-        Mix.Tasks.Soot.Broker.GenConfig.run([
-          "--out",
-          out,
-          "--mosquitto-only",
-          "--resource",
-          "Soot.Test.Fixtures.Device"
-        ])
-      end)
+      gen_config(out, ["--mosquitto-only", "--resource", @shadow])
 
       assert File.exists?(Path.join(out, "mosquitto.acl"))
       refute File.exists?(Path.join(out, "emqx_acl.conf"))
@@ -64,16 +108,7 @@ defmodule Soot.MixTasksTest do
 
     test "--emqx-only skips mosquitto" do
       out = Path.join(@tmp, "broker_emqx")
-
-      capture_io(fn ->
-        Mix.Tasks.Soot.Broker.GenConfig.run([
-          "--out",
-          out,
-          "--emqx-only",
-          "--resource",
-          "Soot.Test.Fixtures.Device"
-        ])
-      end)
+      gen_config(out, ["--emqx-only", "--resource", @shadow])
 
       refute File.exists?(Path.join(out, "mosquitto.acl"))
       refute File.exists?(Path.join(out, "mosquitto.conf"))
@@ -82,17 +117,7 @@ defmodule Soot.MixTasksTest do
 
     test "--backend-user grants a username every topic in both files" do
       out = Path.join(@tmp, "broker_backend")
-
-      capture_io(fn ->
-        Mix.Tasks.Soot.Broker.GenConfig.run([
-          "--out",
-          out,
-          "--backend-user",
-          "backend",
-          "--resource",
-          "Soot.Test.Fixtures.Device"
-        ])
-      end)
+      gen_config(out, ["--backend-user", "backend", "--resource", @shadow])
 
       assert File.read!(Path.join(out, "mosquitto.acl")) =~ "user backend\ntopic readwrite #"
 
@@ -101,25 +126,17 @@ defmodule Soot.MixTasksTest do
     end
 
     test "errors out without --resource" do
-      assert_raise Mix.Error, fn ->
-        capture_io(fn ->
-          Mix.Tasks.Soot.Broker.GenConfig.run(["--out", Path.join(@tmp, "x")])
-        end)
-      end
+      assert_raise Mix.Error, fn -> gen_config(Path.join(@tmp, "x"), []) end
     end
 
     test "rejects --mosquitto-only and --emqx-only together" do
       assert_raise Mix.Error, fn ->
-        capture_io(fn ->
-          Mix.Tasks.Soot.Broker.GenConfig.run([
-            "--out",
-            Path.join(@tmp, "y"),
-            "--mosquitto-only",
-            "--emqx-only",
-            "--resource",
-            "Soot.Test.Fixtures.Device"
-          ])
-        end)
+        gen_config(Path.join(@tmp, "y"), [
+          "--mosquitto-only",
+          "--emqx-only",
+          "--resource",
+          @shadow
+        ])
       end
     end
 
@@ -128,73 +145,57 @@ defmodule Soot.MixTasksTest do
       missing = Path.join(@tmp, "no_such_template.eex")
 
       assert_raise Mix.Error, ~r/--mosquitto-template/, fn ->
-        capture_io(fn ->
-          Mix.Tasks.Soot.Broker.GenConfig.run([
-            "--out",
-            out,
-            "--mosquitto-template",
-            missing,
-            "--resource",
-            "Soot.Test.Fixtures.Device"
-          ])
-        end)
+        gen_config(out, ["--mosquitto-template", missing, "--resource", @shadow])
       end
     end
 
-    test "mosquitto.conf admits clients by certificate and leaves the username to the client" do
+    test "mosquitto.conf: devices by certificate with its CN as username, the backend by password" do
       out = Path.join(@tmp, "broker_conf")
+      gen_config(out, ["--mosquitto-only", "--resource", @shadow])
 
-      capture_io(fn ->
-        Mix.Tasks.Soot.Broker.GenConfig.run([
-          "--out",
-          out,
-          "--mosquitto-only",
-          "--resource",
-          "Soot.Test.Fixtures.Device"
-        ])
-      end)
+      settings = settings(Path.join(out, "mosquitto.conf"))
 
-      settings =
-        out
-        |> Path.join("mosquitto.conf")
-        |> File.read!()
-        |> String.split("\n")
-        |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
-
-      assert "listener 8883" in settings
-      assert "require_certificate true" in settings
-      # A username the ACL can match on has to come from the client:
-      # the certificate's CN is the device id, not the tenant.
-      refute Enum.any?(settings, &String.starts_with?(&1, "use_identity_as_username"))
+      assert "allow_anonymous false" in settings
+      assert "listener 1883 127.0.0.1" in settings
+      assert "password_file #{Path.join(out, "mosquitto.passwd")}" in settings
       assert "acl_file #{Path.join(out, "mosquitto.acl")}" in settings
+
+      # The device listener and its settings come after the backend's.
+      device = Enum.drop_while(settings, &(&1 != "listener 8883"))
+      assert "require_certificate true" in device
+      # The ACL's %u is the device id from the certificate.
+      assert "use_identity_as_username true" in device
+      assert "cafile priv/pki/trust_bundle.pem" in device
     end
 
-    test "substitutes --ca-file/--cert-file/--key-file into mosquitto.conf" do
+    test "substitutes the paths and the backend listener into mosquitto.conf" do
       out = Path.join(@tmp, "broker_paths")
 
-      capture_io(fn ->
-        Mix.Tasks.Soot.Broker.GenConfig.run([
-          "--out",
-          out,
-          "--mosquitto-only",
-          "--ca-file",
-          "/tmp/example/ca.pem",
-          "--cert-file",
-          "/tmp/example/server_chain.pem",
-          "--key-file",
-          "/tmp/example/server_key.pem",
-          "--persistence-dir",
-          "/tmp/example/mosq-data",
-          "--resource",
-          "Soot.Test.Fixtures.Device"
-        ])
-      end)
+      gen_config(out, [
+        "--mosquitto-only",
+        "--ca-file",
+        "/tmp/example/ca.pem",
+        "--cert-file",
+        "/tmp/example/server_chain.pem",
+        "--key-file",
+        "/tmp/example/server_key.pem",
+        "--password-file",
+        "/tmp/example/passwd",
+        "--backend-listener",
+        "1884",
+        "--persistence-dir",
+        "/tmp/example/mosq-data",
+        "--resource",
+        @shadow
+      ])
 
-      conf = File.read!(Path.join(out, "mosquitto.conf"))
-      assert conf =~ "cafile /tmp/example/ca.pem"
-      assert conf =~ "certfile /tmp/example/server_chain.pem"
-      assert conf =~ "keyfile /tmp/example/server_key.pem"
-      assert conf =~ "persistence_location /tmp/example/mosq-data"
+      settings = settings(Path.join(out, "mosquitto.conf"))
+      assert "cafile /tmp/example/ca.pem" in settings
+      assert "certfile /tmp/example/server_chain.pem" in settings
+      assert "keyfile /tmp/example/server_key.pem" in settings
+      assert "password_file /tmp/example/passwd" in settings
+      assert "listener 1884" in settings
+      assert "persistence_location /tmp/example/mosq-data/" in settings
     end
   end
 
