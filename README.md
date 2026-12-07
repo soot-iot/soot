@@ -59,7 +59,9 @@ expects `postgres:postgres@localhost:5432`), ClickHouse (HTTP on 8123)
 and, for MQTT, Mosquitto or EMQX. `docker compose -f
 scripts/docker-compose.base.yml -f scripts/docker-compose.emqx.yml up
 -d --wait` from a checkout of this repository starts all three the way
-the integration test uses them.
+the integration test uses them; that ClickHouse has its own user and
+database, so with it run the commands below with `SOOT_CH_USER=soot
+SOOT_CH_PASSWORD=soot SOOT_CH_DATABASE=telemetry` exported.
 
 ```sh
 mix archive.install hex igniter_new
