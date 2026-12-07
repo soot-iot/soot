@@ -2,13 +2,13 @@ defmodule Soot.MixProject do
   use Mix.Project
 
   @version "0.1.0"
-  @source_url "https://github.com/lawik/soot"
+  @source_url "https://github.com/soot-iot/soot"
 
   def project do
     [
       app: :soot,
       version: @version,
-      elixir: "~> 1.16",
+      elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       consolidate_protocols: Mix.env() == :prod,
@@ -78,19 +78,19 @@ defmodule Soot.MixProject do
       {:soot_segments, github: "soot-iot/soot_segments", branch: "main", override: true},
       {:soot_contracts, github: "soot-iot/soot_contracts", branch: "main", override: true},
       {:soot_admin, github: "soot-iot/soot_admin", branch: "main", override: true},
-      {:igniter, "~> 0.6", optional: true},
+      {:igniter, "~> 0.9", optional: true},
       {:jason, "~> 1.4"},
       # `mix soot.broker.push_emqx` POSTs the rendered EMQX bundle
       # to a running broker's REST API.
-      {:req, "~> 0.5"},
+      {:req, "~> 0.7"},
 
       # Dev / test
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:ex_doc, "~> 0.34", only: [:dev], runtime: false},
+      {:ex_doc, "~> 0.40", only: [:dev], runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
-      {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false},
-      {:usage_rules, "~> 1.2", only: [:dev], runtime: false}
+      {:sobelow, "~> 0.19", only: [:dev, :test], runtime: false},
+      {:usage_rules, "~> 1.3", only: [:dev], runtime: false}
     ]
   end
 end
