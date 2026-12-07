@@ -1,6 +1,12 @@
 # Soot — Backend Roadmap (post-v0.1)
 
-**Status:** Draft v1
+**Status:** Roadmap. Almost everything here is **planned**, not built.
+What has landed from this document: the pass-through ClickHouse writer
+(§5.1, in its simple synchronous form), the AshPostgres seam across the
+OLTP libraries (Phase 7), and the EMQX push task
+(`mix soot.broker.push_emqx` in `soot`, §3.3). Everything else,
+including every "in" row of the §4 matrices, is planned unless a
+section says otherwise.
 **Audience:** Library implementers (continuing where `SPEC.md` left off)
 **Companion:** `DEVICE-SPEC.md` — device-side libraries that consume the
 contract bundle.
@@ -43,13 +49,11 @@ v0.1's ingest, MQTT runtime, and bundle endpoints are correct on the
 golden path and reject the documented error branches, but several
 production-grade behaviors are stubs or absent:
 
-* `SootTelemetry.Writer.Noop` is the default writer. Production needs
-  a real writer that bulk-loads the inbound Arrow batch into
-  ClickHouse, with batching, back-pressure, and retry semantics that
-  the in-memory `Noop` doesn't model. The leading candidate is
-  Arrow-native pass-through (ClickHouse HTTP with `FORMAT Arrow`, or
-  via ADBC / duxedo → ADBC) so the request body never has to be
-  column-decoded server-side.
+* `SootTelemetry.Writer.ClickHouse` forwards each inbound Arrow
+  batch to ClickHouse unopened (§5.1) and is what installed projects
+  use; `SootTelemetry.Writer.Noop` remains the library default so the
+  library's own tests need no infrastructure. What the writer does
+  not have yet is batching, back-pressure and retry.
 * The ingest plug treats the request body as opaque bytes and
   forwards them. Server-side column-shape decoding is explicitly
   deferred — the fingerprint header already declares schema, and a
@@ -98,8 +102,9 @@ not built". `SCALING.md` walks the ceilings; v0.2 builds the seams:
   policy projection. The Writer behavior is the entry point; what's
   missing is a stable wire format between the Elixir app and a
   Rust/Go ingest service.
-* **EMQX cluster API push.** v0.1 emits the JSON; v0.2 ships the HTTP
-  client that pushes it to a cluster's REST endpoint.
+* **EMQX cluster API push.** Implemented: `mix soot.broker.push_emqx`
+  applies the generated EMQX configuration to a running broker through
+  its REST API.
 * **Optional Kafka/Redpanda layer** between ingest and ClickHouse for
   replay and stream processing.
 * **Read-replica routing** for the admin UI.
@@ -139,14 +144,14 @@ re-classified as in-scope / deferred / dropped for v0.2.
 | Custom QoS upgrade / downgrade flows                  | defer |
 | Sticky session management beyond MQTT 5 defaults      | defer |
 | Per-tenant broker isolation (sharded brokers)         | in (drives the `BrokerConfig` per-tenant emission) |
-| Live EMQX dashboard push (`POST /api/v5/...`)         | in   |
+| Live EMQX dashboard push (`POST /api/v5/...`)         | done (`mix soot.broker.push_emqx`) |
 
 ### 4.4 `soot_telemetry`
 
 | item                                                  | v0.2 |
 |-------------------------------------------------------|------|
 | Real Arrow IPC framing decode in `Plug.Ingest`        | defer (pass-through writer doesn't need it) |
-| Arrow-native ClickHouse writer (replaces `Noop`)      | in   |
+| Arrow-native ClickHouse writer (replaces `Noop`)      | done (pass-through; coalescing / back-pressure still planned, §5.1) |
 | Automatic backfill on schema change                   | defer (keep explicit per `SPEC.md` §5.4) |
 | Multi-region replication coordination                 | in (via `Distributed` table generation in DDL) |
 | Tiered storage / cold storage automation              | in (storage-policy emission from retention) |
@@ -201,45 +206,45 @@ The big-ticket items get a sketch here. Smaller backlog items live in
 the per-library matrices above and don't need design docs at this
 level.
 
-### 5.1 ClickHouse writer (replaces `Noop`)
+### 5.1 ClickHouse writer
 
-`SootTelemetry.Writer.ClickHouse` (new module, opt-in via the existing
-`config :soot_telemetry, :writer, …` knob). The writer is
-Arrow-native pass-through: the inbound Arrow IPC body is forwarded to
-ClickHouse without server-side column decoding. Transport candidates,
-decided in implementation:
+**Status:** the pass-through writer is implemented in `soot_telemetry`
+(`SootTelemetry.Writer.ClickHouse`, selected by `config
+:soot_telemetry, :writer, …`; `mix soot_telemetry.install` writes that
+line into consumer projects). Coalescing, back-pressure and retry
+below are planned.
 
-* ClickHouse HTTP interface with `INSERT … FORMAT Arrow`. Cheapest to
-  integrate; an HTTP `POST` of the body bytes plus a SQL preamble.
-* ADBC ClickHouse driver — directly, or via duxedo's already-wired
-  ADBC surface so device path and server path can share the same
-  Arrow → ClickHouse code.
-* `:ch` driver. Available, but does not speak Arrow natively, so
-  using it forces server-side decoding that pass-through avoids.
-  Listed for completeness; not the default.
+Implemented:
 
-Implements the `Writer` behavior with:
+* ClickHouse is reached through the `:ch` driver, which speaks
+  ClickHouse's HTTP interface; it is the only ClickHouse client in the
+  stack. A `Ch` pool (`:pool_size`, default 4) is started by
+  `SootTelemetry.Application` when this writer is configured.
+* One ingest request is one `INSERT`. The request body, an Arrow IPC
+  stream, is sent as the insert payload without being decoded in
+  Elixir (`Ch.query(pool, statement, body, encode: false)`).
+* Server-set fields (`ingest_ts`, `tenant_id`) are added in the SQL
+  projection, so the writer never has to mutate the Arrow buffer and a
+  device cannot choose them:
+  `INSERT INTO <table> (<cols>) SELECT <device cols>, '<tenant>',
+  <received_at> FROM input('<device column structure>') FORMAT
+  ArrowStream`. Columns the schema does not declare are ignored by
+  `input()`.
+* Failures are logged with stream / table / device / tenant context
+  and returned as `{:error, {:clickhouse_insert_failed, reason}}`; the
+  ingest plug answers `500`. The upstream fingerprint check catches
+  the common case where a device sends the wrong schema.
 
-* A pool of HTTP / ADBC connections sized via `:pool_size` (default 4).
-* A bounded mailbox per connection; ingest plug calls `write/1`
-  asynchronously under the hood, with the synchronous `:ok` returned
-  once the batch is enqueued.
+Planned:
+
 * Per-stream batch coalescing: configurable max-rows / max-time
   thresholds before flushing.
-* Back-pressure: when every connection's mailbox is full,
-  `write/1` returns `{:error, :back_pressured}` and the ingest plug
-  surfaces 503 + Retry-After. The rate limiter handles the
-  steady-state; back-pressure handles burst-storm corner cases.
-* Retry on transient ClickHouse errors (server-restart, deadlock)
-  with exponential backoff capped at 30s; permanent errors
-  (column-mismatch, schema-not-found) bypass the writer and surface
-  to the plug as `500` — the upstream fingerprint check catches the
-  common case where a device sends the wrong schema.
-
-Server-set fields (`ingest_ts`, `tenant_id`) are added at the SQL
-projection layer — `INSERT INTO … SELECT *, now() AS ingest_ts,
-$tenant_id AS tenant_id FROM input(<schema>) FORMAT Arrow` — so the
-writer never has to mutate the Arrow buffer.
+* Back-pressure: a bounded queue in front of the pool; when it is
+  full `write/1` returns `{:error, :back_pressured}` and the ingest
+  plug surfaces 503 + Retry-After. The rate limiter handles the
+  steady state; back-pressure handles burst-storm corner cases.
+* Retry on transient ClickHouse errors (server restart, deadlock)
+  with exponential backoff capped at 30s.
 
 The writer is deliberately separate from the ingest plug so a future
 out-of-process ingest service can reuse it.
@@ -260,10 +265,10 @@ range, and to inject server-set fields. Pass-through to ClickHouse
   the IPC envelope without decoding columns; if we want this, it
   lands as a small opt-in helper, not a required decode step.
 
-The Elixir Arrow ecosystem is also still thin — `:explorer`
-transitively pulls Polars, and a hand-rolled IPC decoder over
-`:flatbuffers` is real upfront work. Revisit when either the
-ecosystem matures or a production validation gap appears.
+Decoding on the server would also add an Arrow dependency to the hot
+path for no functional gain. A pure-Elixir Arrow IPC library exists
+(the device side encodes with it), so the opt-in helper is feasible
+when a production validation gap appears.
 
 ### 5.3 OTA via NervesHub
 
@@ -373,7 +378,8 @@ HEAD of each repo.
 ### Phase 7 — Hot-path hardening
 
 * `SootTelemetry.Writer.ClickHouse` Arrow-native pass-through (§5.1)
-  with batch coalescing and back-pressure surface to the plug.
+  — landed; batch coalescing and the back-pressure surface to the
+  plug are still to do.
 * `AshMqtt.Runtime.Client` reconnect + backoff via a small state
   machine (idle → connecting → connected → backoff with capped
   exponential delay).
@@ -388,8 +394,7 @@ HEAD of each repo.
   apply the extension, and register it via app config (`config
   :soot_core, device: MyApp.Device`, etc.). Library tests stay on the
   ETS defaults; consumer integration tests in the `soot` umbrella
-  cover the AshPostgres path. The PKCS11/KMS bundle-signing fix
-  (Problem 3 in `PROBLEMS.md`) remains open.
+  cover the AshPostgres path.
 
 Demo target: a synthetic load test against ClickHouse that drives the
 ingest endpoint above v0.1's stated ceiling and stays stable.
@@ -407,7 +412,7 @@ ingest endpoint above v0.1's stated ceiling and stays stable.
 
 * Out-of-process ingest service wire format (Protobuf or Arrow Flight,
   decided in implementation).
-* Live EMQX cluster API push.
+* Live EMQX cluster API push — landed (`mix soot.broker.push_emqx`).
 * ClickHouse `Distributed` + `ReplicatedMergeTree` DDL emission
   derived from `clickhouse do …` config.
 * Edge-gateway pattern in `soot_core` + `soot_telemetry` (§5.4).
