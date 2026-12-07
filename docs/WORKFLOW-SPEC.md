@@ -1,6 +1,6 @@
 # Soot — Workflows — Specification
 
-**Status:** Draft v1
+**Status:** Planned. Nothing in this document is built: there is no `soot_workflows` package, no workflow pages in `soot_admin`, and `ash_oban` is not a dependency of any Soot library. This is a design for future work.
 **Audience:** Library implementers (continuing where `SPEC.md` and `SPEC-2.md` left off)
 **Companion:** `SPEC.md` §5 (Backend Libraries), `DEVICE-SPEC.md` (shadow + command wire shapes)
 
@@ -21,7 +21,7 @@ The seven principles in `SPEC.md` §2 still hold. Workflow-specific emphases:
 3. **Steps are pure declarations; effects route through Ash.** A `call_action` step invokes an Ash action by name; `publish_command` invokes an `ash_mqtt`-defined action; `query_metric` runs a cloud-side ClickHouse query. The DSL never reaches around the resource layer to do its own IO.
 4. **Durable by default.** Every run is an `ash_oban` job chain; every state transition is persisted as an Ash record. A node restart loses no in-flight workflows. This is the *only* reason to introduce `ash_oban` — Soot has no other background-job needs at v0.2.
 5. **The graph is the spec.** What renders in the admin (liveflow) is exactly what executes — same node IDs, same edges, derived from the same DSL. No drift between visualization and runtime. There is **no** drag-and-drop authoring in v1; flows are authored in code, the UI is read-only-plus-runs.
-6. **Sustained-window conditions are first-class, evaluated in-process.** Numeric triggers like `for: 10.minutes` are a primary use case, not an afterthought. Each active monitor (one workflow × one trigger group key) runs as a supervised GenServer in the cloud service, holding its sliding window in memory via `:dux` (low-level DuckDB+Arrow), fed by the live telemetry hot path. ClickHouse is the source of truth for cold-start hydration and for ad-hoc `:query_metric` steps; it is **not** polled tick-by-tick to evaluate every monitor. `Duxedo` is device-side and not used by cloud workflow code.
+6. **Sustained-window conditions are first-class, evaluated in-process.** Numeric triggers like `for: 10.minutes` are a primary use case, not an afterthought. Each active monitor (one workflow × one trigger group key) runs as a supervised GenServer in the cloud service, holding its sliding window in plain process memory (a bounded queue of `(timestamp, value)` samples with incrementally maintained aggregates), fed by the live telemetry hot path. ClickHouse is the source of truth for cold-start hydration and for ad-hoc `:query_metric` steps; it is **not** polled tick-by-tick to evaluate every monitor.
 7. **Escape hatches.** A `run :module, MyApp.CustomStep` step lets operators drop into arbitrary Elixir for anything the DSL doesn't cover. The DSL is the golden path, not the only path.
 
 ## 3. Concept Model
@@ -49,11 +49,11 @@ Adds one row to the `SPEC.md` §4 library map:
 
 | Library | Role | Depends on |
 |---|---|---|
-| `soot_workflows` | Workflow DSL, runtime, Run/StepExecution resources, monitor supervisor, default workflow modules, liveflow component bundle | `soot_core`, `soot_telemetry`, `ash_mqtt`, `ash_oban`, `:dux` |
+| `soot_workflows` | Workflow DSL, runtime, Run/StepExecution resources, monitor supervisor, default workflow modules, liveflow component bundle | `soot_core`, `soot_telemetry`, `ash_mqtt`, `ash_oban` |
 
 `soot_admin` gains a workflow page (admin pages are operator-installed, so this is an opt-in extension to the existing `soot_admin.install` task — not a hard dep on `soot_workflows` from `soot_admin`). The umbrella `soot` package adds `soot_workflows` to its meta-deps.
 
-`soot_workflows` is `soot_*`, not `ash_*`: it is glued tightly to soot_core's device shadow notifications, soot_telemetry's stream identity and ingest hot path, ash_mqtt's command primitives, and the cloud-side ClickHouse client. The monitor processes use `:dux` directly (DuckDB + Arrow as a per-process windowed buffer); they do **not** depend on `:duxedo`, which is a device-side wrapper and out of place on the cloud service. A standalone `ash_workflows` extension may emerge later from common patterns; not in v1 scope.
+`soot_workflows` is `soot_*`, not `ash_*`: it is glued tightly to soot_core's device shadow notifications, soot_telemetry's stream identity and ingest hot path, ash_mqtt's command primitives, and the cloud-side ClickHouse client. The monitor processes keep their windows in ordinary process state and need no storage dependency. A standalone `ash_workflows` extension may emerge later from common patterns; not in v1 scope.
 
 ### New top-level dep: `ash_oban`
 
@@ -156,7 +156,13 @@ end
 
 A monitor is one workflow × one trigger group key (e.g. `(MyApp.Workflows.HighCPUWarning, %{device_id: "abc"})`). Each active monitor runs as a `SootWorkflows.Monitor` GenServer, registered in a `Registry` and started under `SootWorkflows.MonitorSupervisor` (a `DynamicSupervisor`).
 
-The monitor process holds the sliding window for its group in memory, using `:dux` (low-level DuckDB + Arrow) as a per-process tabular buffer of recent `(timestamp, value)` rows for the configured `column`. `:dux` is well-suited to this — it is in-process, cheap to instantiate, and gives us SQL-level aggregation over the window without re-implementing percentile/avg/etc. by hand. `:duxedo` is **not** used here: it wraps `:dux` with device-specific concerns (Arrow IPC export, soot_device buffer semantics) that don't apply on the cloud service.
+The monitor process holds the sliding window for its group in its own state: a bounded queue (`:queue`, or an ordered ETS table when a monitor wants to share read access) of recent `{timestamp, value}` samples for the configured `column`, plus the running aggregates needed by the trigger. Samples are appended at the tail and expired from the head once they fall out of `sustained_for`, so each sample costs O(1) amortised:
+
+* `:count`, `:sum` and `:avg` are kept as a running count and sum, adjusted on append and on expiry.
+* `:min` and `:max` use a monotonic deque alongside the queue, so the current extreme is always at its head.
+* `:p95` is computed over the window's values on evaluation. The window is small (minutes of one column for one group) and capped by `max_window_samples` (default 10 000; the oldest samples are dropped and the monitor logs once when the cap is hit), so sorting it on evaluation is cheap.
+
+No embedded database is involved; the window is a few kilobytes of terms and disappears with the process.
 
 ```
                                 inbound telemetry hot path
@@ -168,18 +174,18 @@ The monitor process holds the sliding window for its group in memory, using `:du
        Monitor{wf=HighCPU,        Monitor{wf=HighCPU,        Monitor{wf=DeviceOffline,
               dev=abc}                   dev=def}                   dev=abc}
        ┌───────────────┐         ┌───────────────┐          ┌───────────────┐
-       │ :dux window   │         │ :dux window   │          │ :dux window   │
+       │ window queue  │         │ window queue  │          │ window queue  │
        │ ── append ──▶ │         │ ── append ──▶ │          │ ── append ──▶ │
-       │ ── query  ──▶ │ aggregate satisfies     │          │ ...           │
+       │ ── update ──▶ │ aggregate satisfies     │          │ ...           │
        │   value       │ condition? → enqueue Run via       │               │
        └───────────────┘   ash_oban + upsert TriggerState   └───────────────┘
 ```
 
 Lifecycle:
 
-1. **Boot:** `soot_telemetry`'s ingest hot path broadcasts each accepted sample to `Phoenix.PubSub` topic `soot_telemetry:samples:<stream>`. `SootWorkflows.MonitorRouter` subscribes once per `:metric_threshold` trigger declared in the system. On each inbound sample it computes the group key (from the trigger's `group_by`), looks up or starts the monitor process via `Registry` + `DynamicSupervisor.start_child`, and forwards the sample.
-2. **Hydrate on start:** when a monitor starts, it queries ClickHouse for the last `sustained_for` window of samples for its group, loads them into its `:dux` table, and reads `SootWorkflows.TriggerState` to know whether it boots in `:firing` or `:clear`. This makes the system robust to node restarts — a monitor restarted mid-firing does not falsely re-trigger.
-3. **On each sample:** append to the `:dux` table; prune rows older than `sustained_for`; re-evaluate the aggregate. If the condition transitions `clear → firing`, enqueue a Run and upsert `TriggerState`. If it transitions `firing → clear`, upsert `TriggerState` and (if the workflow declares `on_clear`) enqueue a clear Run.
+1. **Boot:** `soot_telemetry`'s ingest hot path broadcasts each accepted sample to `Phoenix.PubSub` topic `soot_telemetry:samples:<stream>`. (This is new work in `soot_telemetry`: today the ingest plug forwards the Arrow body to ClickHouse unopened, so the broadcast needs an opt-in decode of the monitored columns for streams that have a `:metric_threshold` trigger.) `SootWorkflows.MonitorRouter` subscribes once per `:metric_threshold` trigger declared in the system. On each inbound sample it computes the group key (from the trigger's `group_by`), looks up or starts the monitor process via `Registry` + `DynamicSupervisor.start_child`, and forwards the sample.
+2. **Hydrate on start:** when a monitor starts, it queries ClickHouse for the last `sustained_for` window of samples for its group, loads them into its window queue, and reads `SootWorkflows.TriggerState` to know whether it boots in `:firing` or `:clear`. This makes the system robust to node restarts — a monitor restarted mid-firing does not falsely re-trigger.
+3. **On each sample:** append to the window; expire samples older than `sustained_for`; update and re-evaluate the aggregate. If the condition transitions `clear → firing`, enqueue a Run and upsert `TriggerState`. If it transitions `firing → clear`, upsert `TriggerState` and (if the workflow declares `on_clear`) enqueue a clear Run.
 4. **Re-evaluation timer (optional):** when `reevaluate_every` is set, the monitor also re-evaluates on a timer even without a new sample. This catches the case where samples stop arriving (e.g. device dropped offline) but the *time-based* nature of the condition (e.g. `count == 0 for 5m`) needs the clock to advance for the predicate to flip.
 5. **Idle shutdown:** if no samples and no transitions for `idle_timeout` (default `2 * sustained_for`), the monitor terminates. Its window state is lost, but TriggerState in Postgres persists the firing/clear flag, and the next inbound sample re-hydrates from ClickHouse. This keeps cardinality bounded — a fleet of 100k devices with 5 monitors does not require 500k always-on processes; only the actively-sampling subset has live monitors.
 
@@ -287,7 +293,7 @@ step :recent_temp_avg, :query_metric do
 end
 ```
 
-Compiles to a single ClickHouse query issued via the cloud-side `:ch` driver (the same client `soot_telemetry`'s writer uses). Output is the scalar (or per-group map for multi-group queries). This step does **not** use the per-monitor `:dux` window, since `:query_metric` is by definition a one-shot lookup at step-execution time, not a continuously-evaluated condition.
+Compiles to a single ClickHouse query issued via the cloud-side `:ch` driver (the same client `soot_telemetry`'s writer uses). Output is the scalar (or per-group map for multi-group queries). This step does **not** use the per-monitor window, since `:query_metric` is by definition a one-shot lookup at step-execution time, not a continuously-evaluated condition.
 
 ### 7.4 `:branch`
 
@@ -596,7 +602,7 @@ Three phases, sequenced. Each phase ends with green CI on `soot_workflows` and a
 * `TriggerState` resource + the per-monitor `SootWorkflows.Monitor` GenServer, `MonitorRouter` PubSub fan-out from the soot_telemetry hot path, `MonitorSupervisor`, and ClickHouse-backed cold-start hydration via the `:ch` driver.
 * `:wait_for`, `:parallel`, `:join`, `:query_metric`, `:publish_command`.
 * `concurrency` semantics (one_per_key debouncing).
-* Tests: each trigger end-to-end with real Postgres, real Oban, and (for `:metric_threshold`) real ClickHouse for the cold-start hydration path. The per-monitor `:dux` windowing logic is unit-testable in isolation by feeding the `Monitor` GenServer a sequence of samples and asserting transition behavior — no ClickHouse needed for that layer. Full ingest-to-warning integration runs in `soot_workflows`'s integration suite, mirroring `INTEGRATION-SPEC.md`.
+* Tests: each trigger end-to-end with real Postgres, real Oban, and (for `:metric_threshold`) real ClickHouse for the cold-start hydration path. The per-monitor windowing logic is unit-testable in isolation by feeding the `Monitor` GenServer a sequence of samples and asserting transition behavior — no ClickHouse needed for that layer. Full ingest-to-warning integration runs in `soot_workflows`'s integration suite, mirroring `INTEGRATION-SPEC.md`.
 
 ### W3 — soot_admin integration + liveflow + installer + warnings
 
