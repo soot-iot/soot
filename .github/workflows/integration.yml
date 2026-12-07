@@ -99,9 +99,11 @@ jobs:
         run: ./scripts/integration_e2e.sh setup
 
       - name: gen-backend (mix igniter.new --install soot)
+        id: gen_backend
         run: ./scripts/integration_e2e.sh gen-backend
 
       - name: seed (database, PKI, demo devices, ClickHouse tables, contract, broker config)
+        id: seed
         run: ./scripts/integration_e2e.sh seed
 
       - name: backend-tests (generated project's test suite)
@@ -113,13 +115,20 @@ jobs:
       - name: device-flow (enroll, contract, Arrow upload, read back from ClickHouse)
         run: ./scripts/integration_e2e.sh device-flow
 
+      # The stages below do not depend on the ones before them having
+      # passed, only on what they use having been set up: a failure in
+      # one part should not hide the state of the others.
       - name: broker-acl (generated rules enforced by the broker)
+        if: ${{ !cancelled() && steps.seed.outcome == 'success' }}
         run: ./scripts/integration_e2e.sh broker-acl
 
       - name: gen-device (mix igniter.new --install soot_device, host tests)
+        id: gen_device
+        if: ${{ !cancelled() && steps.gen_backend.outcome == 'success' }}
         run: ./scripts/integration_e2e.sh gen-device
 
       - name: build-firmware (qemu_aarch64)
+        if: ${{ !cancelled() && steps.gen_device.outcome == 'success' }}
         run: ./scripts/integration_e2e.sh build-firmware
 
       - name: Backend log
