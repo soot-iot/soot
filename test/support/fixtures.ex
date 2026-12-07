@@ -4,6 +4,8 @@ defmodule Soot.Test.Fixtures.Domain do
 
   resources do
     resource Soot.Test.Fixtures.Device
+    resource Soot.Test.Fixtures.Shadow
+    resource Soot.Test.Fixtures.Commands
   end
 end
 
@@ -25,6 +27,57 @@ defmodule Soot.Test.Fixtures.Device do
 
   mqtt do
     topic("tenants/:tenant_id/devices/:device_id/up", as: :up, direction: :outbound)
+  end
+end
+
+# The shapes `mix soot.install --example` generates.
+defmodule Soot.Test.Fixtures.Shadow do
+  @moduledoc false
+
+  use Ash.Resource,
+    domain: Soot.Test.Fixtures.Domain,
+    extensions: [AshMqtt.Shadow]
+
+  mqtt_shadow do
+    base "tenants/:tenant_id/devices/:device_id/shadow"
+    as :device_shadow
+    qos 1
+    retain true
+    payload_format :json
+    acl :device_owned
+
+    desired_attributes [:identify]
+    reported_attributes [:identify, :firmware_version, :uptime_s]
+  end
+
+  attributes do
+    uuid_primary_key :id
+  end
+end
+
+defmodule Soot.Test.Fixtures.Commands do
+  @moduledoc false
+
+  use Ash.Resource,
+    domain: Soot.Test.Fixtures.Domain,
+    extensions: [AshMqtt.Resource]
+
+  mqtt do
+    qos 1
+    payload_format :json
+
+    command :ping,
+      topic: "tenants/:tenant_id/devices/:device_id/cmd/ping",
+      reply: true,
+      timeout: 1_000
+
+    command :reboot,
+      topic: "tenants/:tenant_id/devices/:device_id/cmd/reboot",
+      payload_format: :empty
+  end
+
+  attributes do
+    uuid_primary_key :id
   end
 end
 

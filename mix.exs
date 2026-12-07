@@ -65,7 +65,15 @@ defmodule Soot.MixProject do
   defp aliases do
     [
       format: "format --migrate",
-      credo: "credo --strict"
+      credo: "credo --strict",
+      # GHSA-w4f7-4cxr-rv3c (header splitting through cowlib's
+      # structured-field encoder) lists two affected ranges: cowboy
+      # < 2.16.0 and gun < 2.4.0. mix_audit 2.1 checks every range of an
+      # advisory against each package it names, so it flags gun 2.8.0
+      # (from emqtt) for being < 2.16.0. gun 2.8.0 is outside gun's own
+      # range and is not affected. Drop the ignore once mix_audit
+      # matches ranges per package.
+      "deps.audit": "deps.audit --ignore-advisory-ids GHSA-w4f7-4cxr-rv3c"
     ]
   end
 
@@ -78,6 +86,10 @@ defmodule Soot.MixProject do
       {:soot_segments, github: "soot-iot/soot_segments", branch: "main", override: true},
       {:soot_contracts, github: "soot-iot/soot_contracts", branch: "main", override: true},
       {:soot_admin, github: "soot-iot/soot_admin", branch: "main", override: true},
+      # The MQTT client behind `Soot.MQTT` (`AshMqtt.Runtime.Transport.EMQTT`);
+      # optional in ash_mqtt. Its `quicer` dependency is a NIF built
+      # with cmake.
+      {:emqtt, "~> 1.16"},
       {:igniter, "~> 0.9", optional: true},
       # `mix soot.seed --demo` generates device keys and CSRs.
       {:x509, "~> 0.9"},

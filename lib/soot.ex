@@ -16,6 +16,10 @@ defmodule Soot do
       broker.
     * `mix soot.gen.phoenix_test`: a `phoenix_test` suite for the
       generated project.
+    * `Soot.MQTT` and `Soot.ShadowStore`: the backend's MQTT
+      connection, joining `ash_mqtt`'s runtime (shadow listener, action
+      listener, commands) to `soot_core`'s device shadows. The
+      installer generates `<App>.Mqtt` around it.
 
   The repository also holds the end-to-end integration test
   (`scripts/integration_e2e.sh`) and the design documents (`docs/`).
