@@ -222,7 +222,7 @@ SKIP_FIRMWARE=1 ./scripts/integration_e2e.sh all
 | `gen-backend` | the Quickstart's `mix igniter.new ... --install soot` works from nothing and the result compiles without warnings |
 | `seed` | `ash.setup`, `ash_pki.init`, `soot.seed --demo`, `soot_telemetry.migrate`, `soot.contracts.build` and `soot.broker.gen_config` all run against real services |
 | `backend-tests` | `mix soot.gen.phoenix_test` and the generated project's test suite |
-| `start-backend` | the app boots; sign-in page, admin redirect, and the device listener refusing a client without a certificate |
+| `start-backend` | the app boots; the device listener refuses a client without a certificate; the seeded admin signs in by magic link (taken from `/dev/mailbox`) and `/admin` renders |
 | `device-flow` | `soot_device_protocol` enrolls with a seeded bootstrap certificate and token, verifies the contract bundle, uploads an immediate stream and a Mobius-backed batch stream with its Arrow encoder, and the rows are read back from ClickHouse; the token cannot be reused |
 | `broker-acl` | the generated ACL, loaded into the real broker (EMQX: `mix soot.broker.push_emqx`), lets a device use its own shadow topics and blocks another device's, another tenant's, undeclared topics and anonymous clients |
 | `gen-device` | the device Quickstart below, and the generated device project's host tests |

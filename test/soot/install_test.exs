@@ -572,6 +572,8 @@ defmodule Mix.Tasks.Soot.InstallTest do
       assert listener =~ "plug: TestWeb.Endpoint, scheme: :https"
       assert listener =~ "Bandit.child_spec()"
       assert listener =~ "Application.get_env(:test, __MODULE__)"
+      # Only listens when the endpoint serves, not for every mix task.
+      assert listener =~ "Application.get_env(:phoenix, :serve_endpoints, false)"
 
       assert diff(result, only: "lib/test/application.ex") =~ "Test.DeviceListener"
     end

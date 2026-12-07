@@ -16,7 +16,8 @@
 #                  soot_telemetry.migrate (ClickHouse tables),
 #                  soot.contracts.build, soot.broker.gen_config
 #   backend-tests  mix soot.gen.phoenix_test + mix test in the generated app
-#   start-backend  mix phx.server in the background
+#   start-backend  mix phx.server in the background; sign in as the seeded
+#                  admin by magic link and load /admin
 #   device-flow    scripts/e2e_device.exs: enroll, fetch the contract,
 #                  upload Arrow batches, read them back from ClickHouse
 #   broker-acl     load the generated ACL into the broker and check that
@@ -301,6 +302,48 @@ check_backend_surface() {
   [[ "$code" == 403 ]] || fail "contract endpoint without a client certificate answered $code, expected 403"
 
   log "backend surface ok: /sign-in 200, /admin 302, device listener refuses clients without a certificate"
+
+  check_magic_link_sign_in "$base"
+}
+
+# The sign-in the README describes, with curl standing in for the
+# browser: request a magic link for the seeded admin, take it from the
+# dev mailbox, confirm it, and load the admin UI with the session.
+check_magic_link_sign_in() {
+  local base="$1" jar="$TMP/signin.cookies" page="$TMP/signin.html" csrf code link token
+
+  hidden() { grep -o "name=\"$1\"[^>]*value=\"[^\"]*\"" "$page" | head -1 | sed 's/.*value="//; s/"$//'; }
+
+  rm -f "$jar"
+  curl -s -c "$jar" "$base/sign-in" > "$page"
+  csrf="$(grep -o 'name="csrf-token" content="[^"]*"' "$page" | sed 's/.*content="//; s/"$//')"
+
+  code="$(curl -s -b "$jar" -c "$jar" -o /dev/null -w '%{http_code}' -X POST "$base/auth/user/magic_link/request" \
+    --data-urlencode "_csrf_token=$csrf" --data-urlencode 'user[email]=admin@example.com')"
+  [[ "$code" == 302 ]] || fail "requesting a magic link answered $code, expected 302"
+
+  link=""
+  for _ in $(seq 1 10); do
+    link="$(curl -s "$base/dev/mailbox/json" | grep -o "$base/magic_link/[A-Za-z0-9._-]*" | head -1 || true)"
+    [[ -n "$link" ]] && break
+    sleep 1
+  done
+  [[ -n "$link" ]] || fail "no magic-link email for admin@example.com pointing at $base in /dev/mailbox"
+
+  curl -s -b "$jar" -c "$jar" "$link" > "$page"
+  csrf="$(hidden _csrf_token)"
+  token="$(hidden 'user\[token\]')"
+  [[ -n "$csrf" && -n "$token" ]] || fail "the magic-link page has no sign-in form"
+
+  code="$(curl -s -b "$jar" -c "$jar" -o /dev/null -w '%{http_code}' -X POST "$base/auth/user/magic_link" \
+    --data-urlencode "_csrf_token=$csrf" --data-urlencode "user[token]=$token")"
+  [[ "$code" == 302 ]] || fail "confirming the magic link answered $code, expected 302"
+
+  code="$(curl -s -b "$jar" -o "$page" -w '%{http_code}' "$base/admin")"
+  [[ "$code" == 200 ]] && grep -q 'Soot Admin' "$page" && grep -q 'admin@example.com' "$page" \
+    || fail "GET /admin after signing in answered $code or did not render the admin UI"
+
+  log "admin@example.com signed in by magic link and /admin renders"
 }
 
 stage_stop_backend() {

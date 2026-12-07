@@ -547,7 +547,10 @@ if Code.ensure_loaded?(Igniter) do
         `SOOT_DEVICE_PORT`, `SOOT_TLS_CERT`, `SOOT_TLS_KEY` and
         `SOOT_TLS_CA`. Without that configuration, which is the case
         until `mix ash_pki.init` has written the server certificate,
-        nothing is started.
+        nothing is started. Like the endpoint itself it only listens
+        when the endpoint serves (`mix phx.server`, or `server: true`
+        in its configuration), not for every mix task that boots the
+        application.
 
         If TLS is terminated by a proxy instead, remove this from the
         supervision tree and see `AshPki.Plug.MTLS` for `:header_mode`.
@@ -556,20 +559,27 @@ if Code.ensure_loaded?(Igniter) do
         \"\"\"
 
         def child_spec(_opts) do
-          case Application.get_env(:#{app}, __MODULE__) do
-            nil ->
-              %{id: __MODULE__, start: {__MODULE__, :not_configured, []}, restart: :temporary}
+          opts = Application.get_env(:#{app}, __MODULE__)
 
-            opts ->
-              [plug: #{inspect(endpoint)}, scheme: :https]
-              |> Keyword.merge(opts)
-              |> Bandit.child_spec()
-              |> Map.put(:id, __MODULE__)
+          if opts && serving?() do
+            [plug: #{inspect(endpoint)}, scheme: :https]
+            |> Keyword.merge(opts)
+            |> Bandit.child_spec()
+            |> Map.put(:id, __MODULE__)
+          else
+            %{id: __MODULE__, start: {__MODULE__, :not_started, []}, restart: :temporary}
           end
         end
 
         @doc false
-        def not_configured, do: :ignore
+        def not_started, do: :ignore
+
+        # The same condition Phoenix uses to decide whether an endpoint
+        # starts its listeners.
+        defp serving? do
+          Application.get_env(:phoenix, :serve_endpoints, false) or
+            Keyword.get(Application.get_env(:#{app}, #{inspect(endpoint)}, []), :server, false)
+        end
         """)
         |> Igniter.Project.Application.add_new_child(listener, after: [endpoint])
         |> device_listener_runtime_config(app, listener)
@@ -579,9 +589,10 @@ if Code.ensure_loaded?(Igniter) do
     defp device_listener_runtime_config(igniter, app, listener) do
       code = """
       # Device-facing HTTPS listener (mutual TLS). Added by `mix soot.install`.
-      soot_tls_cert = System.get_env("SOOT_TLS_CERT", "priv/pki/server_chain.pem")
-      soot_tls_key = System.get_env("SOOT_TLS_KEY", "priv/pki/server_key.pem")
-      soot_tls_ca = System.get_env("SOOT_TLS_CA", "priv/pki/trust_bundle.pem")
+      # Relative paths are taken from the directory the app is started in.
+      soot_tls_cert = Path.expand(System.get_env("SOOT_TLS_CERT", "priv/pki/server_chain.pem"))
+      soot_tls_key = Path.expand(System.get_env("SOOT_TLS_KEY", "priv/pki/server_key.pem"))
+      soot_tls_ca = Path.expand(System.get_env("SOOT_TLS_CA", "priv/pki/trust_bundle.pem"))
 
       if File.exists?(soot_tls_cert) and File.exists?(soot_tls_key) and File.exists?(soot_tls_ca) do
         config :#{app}, #{inspect(listener)},
