@@ -1,12 +1,15 @@
 name: Integration (E2E)
 
 # Runs scripts/integration_e2e.sh: the README's Quickstart from an empty
-# directory against real Postgres, ClickHouse and an MQTT broker, then
-# the device runtime (soot_device_protocol) enrolling, uploading Arrow
-# telemetry and the rows read back from ClickHouse, the generated
-# broker ACL enforced by the broker, and a Nerves firmware build of the
-# generated device project. See docs/INTEGRATION-SPEC.md and the README
-# section "Integration test" for what each stage proves.
+# directory against real Postgres, ClickHouse and an MQTT broker set up
+# for client certificates by the generated backend's own tasks, then
+# the device runtime (soot_device_protocol): enrollment, Arrow
+# telemetry read back from ClickHouse, shadow and command round trips
+# over MQTT with the enrolled certificate, what another device's
+# certificate can and cannot do on the broker, a backend restart, and a
+# Nerves firmware build of the generated device project. See
+# docs/INTEGRATION-SPEC.md and the README section "Integration test"
+# for what each stage proves.
 #
 # One job per broker; they share the script and
 # scripts/docker-compose.base.yml only.
@@ -86,13 +89,16 @@ jobs:
           mix archive.install --force hex phx_new
           mix archive.install --force hex nerves_bootstrap
 
-      - name: Restore the Hex and Nerves artifact caches
+      # ~/.cache/mix/installs holds the build of scripts/e2e_device.exs's
+      # Mix.install (the device runtime and the emqtt NIF).
+      - name: Restore the Hex, Mix.install and Nerves artifact caches
         uses: actions/cache@v6
         with:
           path: |
             ~/.hex
             ~/.nerves
-          key: e2e-${{ runner.os }}-${{ matrix.broker }}-${{ hashFiles('mix.lock') }}
+            ~/.cache/mix/installs
+          key: e2e-${{ runner.os }}-${{ matrix.broker }}-${{ hashFiles('mix.lock', 'scripts/e2e_device.exs') }}
           restore-keys: e2e-${{ runner.os }}-${{ matrix.broker }}-
 
       - name: setup (docker compose up)
@@ -110,18 +116,22 @@ jobs:
         run: ./scripts/integration_e2e.sh backend-tests
 
       - name: start-backend
+        id: start_backend
+        if: ${{ !cancelled() && steps.seed.outcome == 'success' }}
         run: ./scripts/integration_e2e.sh start-backend
 
-      - name: device-flow (enroll, contract, Arrow upload, read back from ClickHouse)
+      - name: broker-setup (mutual TLS, generated ACL, certificate check; backend connects)
+        id: broker_setup
+        if: ${{ !cancelled() && steps.start_backend.outcome == 'success' }}
+        run: ./scripts/integration_e2e.sh broker-setup
+
+      - name: device-flow (enroll, contract, Arrow upload, MQTT shadow and commands, identity, backend restart)
+        if: ${{ !cancelled() && steps.broker_setup.outcome == 'success' }}
         run: ./scripts/integration_e2e.sh device-flow
 
       # The stages below do not depend on the ones before them having
       # passed, only on what they use having been set up: a failure in
       # one part should not hide the state of the others.
-      - name: broker-acl (generated rules enforced by the broker)
-        if: ${{ !cancelled() && steps.seed.outcome == 'success' }}
-        run: ./scripts/integration_e2e.sh broker-acl
-
       - name: gen-device (mix igniter.new --install soot_device, host tests)
         id: gen_device
         if: ${{ !cancelled() && steps.gen_backend.outcome == 'success' }}

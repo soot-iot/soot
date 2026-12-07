@@ -4,10 +4,13 @@
 #   docker compose -f scripts/docker-compose.base.yml \
 #                  -f scripts/docker-compose.mosquitto.yml up -d --wait
 #
-# The broker requires a username and password and reads its ACL from a
-# file. Both start out empty (nobody can connect); the script copies
-# the ACL rendered by `mix soot.broker.gen_config` and the test users
-# into the container and reloads the broker (SIGHUP).
+# As started here nobody can connect. The script's `broker-setup` stage
+# copies what `mix soot.broker.gen_config` rendered (mosquitto.conf,
+# mosquitto.acl), the fleet's CA certificates and a server certificate
+# to /mosquitto/config/soot, adds the backend's user to the password
+# file and restarts the container, which then runs that configuration:
+# port 8883 requires a client certificate and takes the user name from
+# its common name, port 1883 is the backend's, by password.
 
 services:
   mosquitto:
@@ -18,14 +21,17 @@ services:
       - -c
       - |
         cfg=/mosquitto/config
-        printf 'listener 1883\nallow_anonymous false\npassword_file %s/passwd\nacl_file %s/acl\npersistence false\nlog_dest stdout\nlog_type error\nlog_type warning\n' "$$cfg" "$$cfg" > "$$cfg/mosquitto.conf"
-        : > "$$cfg/passwd"
-        : > "$$cfg/acl"
-        chown mosquitto:mosquitto "$$cfg/passwd" "$$cfg/acl"
-        chmod 0600 "$$cfg/passwd" "$$cfg/acl"
+        if [ -f "$$cfg/soot/mosquitto.conf" ]; then
+          chown -R mosquitto:mosquitto "$$cfg/soot"
+          chmod 0700 "$$cfg/soot"
+          chmod 0600 "$$cfg"/soot/*
+          exec mosquitto -c "$$cfg/soot/mosquitto.conf"
+        fi
+        printf 'listener 1883\nallow_anonymous false\npersistence false\nlog_dest stdout\nlog_type error\nlog_type warning\n' > "$$cfg/mosquitto.conf"
         exec mosquitto -c "$$cfg/mosquitto.conf"
     ports:
       - "127.0.0.1:${SOOT_E2E_MQTT_PORT:-1883}:1883"
+      - "127.0.0.1:${SOOT_E2E_MQTTS_PORT:-8883}:8883"
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 1883"]
       interval: 3s

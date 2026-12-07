@@ -4,11 +4,24 @@
 #   docker compose -f scripts/docker-compose.base.yml \
 #                  -f scripts/docker-compose.emqx.yml up -d --wait
 #
-# The broker requires a username and password (built-in database; the
-# script creates the users over the REST API) and denies whatever no
-# authorization rule allows. The rules are pushed by the script with
-# `mix soot.broker.push_emqx`, authenticated with the API key in
-# `emqx_api_keys`.
+# As started here the broker knows no users and denies whatever no
+# authorization rule allows. The script's `broker-setup` stage then
+# makes it the broker of the generated backend:
+#
+#   * copies the fleet's CA certificates and a server certificate to
+#     /opt/emqx/etc/soot and loads the configuration rendered by
+#     `mix ash_mqtt.gen.emqx_auth` (`emqx ctl conf load`): the TLS
+#     listener on 8883 then requires a client certificate from the
+#     fleet's CA, and an HTTP authenticator asks the backend's
+#     /broker/auth whether client id and username belong to it;
+#   * `mix ash_mqtt.push.emqx_auth` moves that authenticator to the
+#     front of the chain, `mix soot.broker.push_emqx` loads the ACL;
+#   * creates the backend's own user in the built-in database. The
+#     backend connects to the plain listener on 1883, which a real
+#     deployment keeps away from devices.
+#
+# The REST API key comes from `emqx_api_keys`. `host.docker.internal`
+# is how the broker reaches the backend running on the host.
 
 services:
   emqx:
@@ -21,10 +34,13 @@ services:
       EMQX_AUTHENTICATION__1__USER_ID_TYPE: username
       EMQX_AUTHORIZATION__NO_MATCH: deny
       EMQX_API_KEY__BOOTSTRAP_FILE: /opt/emqx/etc/soot_e2e_api_keys
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./emqx_api_keys:/opt/emqx/etc/soot_e2e_api_keys:ro
     ports:
       - "127.0.0.1:${SOOT_E2E_MQTT_PORT:-1883}:1883"
+      - "127.0.0.1:${SOOT_E2E_MQTTS_PORT:-8883}:8883"
       - "127.0.0.1:${SOOT_E2E_EMQX_DASH_PORT:-18083}:18083"
     healthcheck:
       test: ["CMD", "/opt/emqx/bin/emqx", "ctl", "status"]
