@@ -1,54 +1,28 @@
 name: Integration (E2E)
 
-# Full end-to-end integration test for the Soot framework. Generates
-# a backend and a Nerves device project from scratch by running the
-# README's Quickstart literally — no path-deps, no `mix.exs` patching.
-# Brings up real Postgres / EMQX-or-Mosquitto / ClickHouse, builds a
-# qemu_aarch64 firmware, boots it, and asserts wire-level protocol
-# behavior.
+# Runs scripts/integration_e2e.sh: the README's Quickstart from an empty
+# directory against real Postgres, ClickHouse and an MQTT broker, then
+# the device runtime (soot_device_protocol) enrolling, uploading Arrow
+# telemetry and the rows read back from ClickHouse, the generated
+# broker ACL enforced by the broker, and a Nerves firmware build of the
+# generated device project. See docs/INTEGRATION-SPEC.md and the README
+# section "Integration test" for what each stage proves.
 #
-# This is the gate that says "an evaluator following the README's
-# Quickstart from zero will end up with bits flowing." See
-# INTEGRATION-SPEC.md in the soot meta-package for the full design.
+# One job per broker; they share the script and
+# scripts/docker-compose.base.yml only.
 #
-# EMQX and Mosquitto are split into independent matrix legs that
-# share only `scripts/integration_e2e.sh` and
-# `scripts/docker-compose.base.yml`. Each broker has its own overlay
-# (`docker-compose.emqx.yml` / `docker-compose.mosquitto.yml`) so a
-# change to one broker can't accidentally touch the other.
-#
-# Most of the work happens inside `scripts/integration_e2e.sh` —
-# this workflow is a thin wrapper around the same stages a developer
-# runs locally. If a step fails, reproduce locally with:
+# Reproduce a failing stage locally with the same script:
 #
 #   SOOT_E2E_BROKER=emqx ./scripts/integration_e2e.sh setup
 #   SOOT_E2E_BROKER=emqx ./scripts/integration_e2e.sh gen-backend
-#   SOOT_E2E_BROKER=emqx ./scripts/integration_e2e.sh seed
-#   SOOT_E2E_BROKER=emqx ./scripts/integration_e2e.sh start-backend
-#   SOOT_E2E_BROKER=emqx ./scripts/integration_e2e.sh gen-device
-#   SOOT_E2E_BROKER=emqx ./scripts/integration_e2e.sh build-firmware
-#   SOOT_E2E_BROKER=emqx ./scripts/integration_e2e.sh boot-and-test
+#   ...
 
 on:
   push:
     branches: [main]
-    paths:
-      - 'lib/**'
-      - 'priv/**'
-      - 'scripts/integration_e2e.sh'
-      - 'scripts/docker-compose.*.yml'
-      - '.github/workflows/integration.yml'
   pull_request:
-    paths:
-      - 'lib/**'
-      - 'priv/**'
-      - 'scripts/integration_e2e.sh'
-      - 'scripts/docker-compose.*.yml'
-      - '.github/workflows/integration.yml'
   workflow_dispatch:
 
-# Cancel superseded runs on the same ref so a fast-typed PR doesn't
-# pile up multi-minute integration runs.
 concurrency:
   group: integration-${{ github.ref }}
   cancel-in-progress: true
@@ -56,8 +30,11 @@ concurrency:
 jobs:
   e2e:
     name: E2E (${{ matrix.broker }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # ubuntu-24.04 rather than -latest: dependencies of the generated
+    # projects build C code (the quicer NIF behind emqtt among them)
+    # that does not compile with GCC 15.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
 
     strategy:
       fail-fast: false
@@ -67,65 +44,41 @@ jobs:
     env:
       MIX_ENV: dev
       SOOT_E2E_BROKER: ${{ matrix.broker }}
-      # On PR runs, point `--install soot@github:soot-iot/soot@<ref>`
-      # at the PR's head SHA so the test exercises the code under
-      # review, not whatever's already on main. On push/schedule
-      # runs, fall back to the branch ref. soot-iot/soot must be
-      # public for fork PRs to resolve this; that's already the case.
+      # Install the commit under test, not whatever main points at.
       SOOT_E2E_REF: ${{ github.event.pull_request.head.sha || github.sha }}
 
     steps:
-      - name: Checkout soot meta-package
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      # Nerves projects' generated config.exs reads ~/.ssh/*.pub at
-      # compile time to populate authorized_keys for the firmware's
-      # ssh subsystem. Without one, `mix deps.get` for the device
-      # bails. The key never leaves the runner; it exists only to
-      # make the generated config valid.
-      - name: Generate SSH key for Nerves authorized_keys
+      # A generated Nerves project reads ~/.ssh/*.pub at compile time
+      # for the firmware's authorized_keys. The key never leaves the
+      # runner.
+      - name: Generate an SSH key for the Nerves project
         run: |
           mkdir -p ~/.ssh
           ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N "" -C "soot-e2e@runner"
 
-      - name: Install OS deps (qemu, nerves build deps, postgres-client)
+      - name: Install OS packages
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            qemu-system-arm \
             postgresql-client \
-            libmnl-dev \
-            libssl-dev \
-            automake \
-            autoconf \
-            build-essential \
-            pkg-config
-          # libmnl-dev is needed by nerves_uevent (compiled at
-          # `mix deps.compile` time on the host target before
-          # firmware crossbuilds). The other build tools are needed
-          # by various Nerves transitive C deps. ClickHouse client
-          # is unnecessary on the host — the script shells through
-          # docker exec for any CH commands.
+            libmnl-dev libssl-dev automake autoconf build-essential pkg-config cmake \
+            squashfs-tools
 
       - name: Install fwup
         run: |
-          # `mix firmware` shells out to `fwup` to assemble the .fw
-          # image. fwup isn't in Ubuntu's repos — pull a pinned
-          # release deb from the upstream project. Bump the version
-          # below when testing against newer Nerves releases.
           FWUP_VERSION=1.13.0
           curl -fsSL -o /tmp/fwup.deb \
             "https://github.com/fwup-home/fwup/releases/download/v${FWUP_VERSION}/fwup_${FWUP_VERSION}_amd64.deb"
           sudo apt-get install -y /tmp/fwup.deb
-          fwup --version
 
-      - name: Set up BEAM
-        uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@v1
         with:
-          elixir-version: "1.18.4"
-          otp-version: "28.3.2"
+          elixir-version: "1.20.5"
+          otp-version: "29.1.3"
 
-      - name: Install igniter_new + phx_new + nerves_bootstrap archives
+      - name: Install the project generators
         run: |
           mix local.hex --force
           mix local.rebar --force
@@ -133,71 +86,47 @@ jobs:
           mix archive.install --force hex phx_new
           mix archive.install --force hex nerves_bootstrap
 
-      # ---- Caches: hex + per-broker generated builds + Nerves system ----
-      - name: Restore Hex cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.hex
-          key: hex-${{ runner.os }}-${{ matrix.broker }}-${{ hashFiles('mix.lock') }}
-          restore-keys: hex-${{ runner.os }}-${{ matrix.broker }}-
-
-      - name: Restore /tmp/soot_e2e build caches (backend + device)
-        uses: actions/cache@v4
+      - name: Restore the Hex and Nerves artifact caches
+        uses: actions/cache@v6
         with:
           path: |
-            /tmp/soot_e2e/my_iot/_build
-            /tmp/soot_e2e/my_iot/deps
-            /tmp/soot_e2e/my_device/_build
-            /tmp/soot_e2e/my_device/deps
-          # Cache key must invalidate when soot's deps change. The
-          # generated project's mix.lock isn't on disk yet; the soot
-          # meta-package's mix.lock pins all transitive github SHAs
-          # we'd resolve through `--install soot@github:...`, so it's
-          # the right invalidation signal.
-          key: e2e-build-${{ runner.os }}-${{ matrix.broker }}-${{ hashFiles('mix.lock') }}
-          restore-keys: e2e-build-${{ runner.os }}-${{ matrix.broker }}-
-
-      - name: Restore Nerves system cache (qemu_aarch64 buildroot)
-        uses: actions/cache@v4
-        with:
-          path: |
+            ~/.hex
             ~/.nerves
-          key: nerves-qemu-aarch64-${{ runner.os }}
-          restore-keys: nerves-qemu-aarch64-
+          key: e2e-${{ runner.os }}-${{ matrix.broker }}-${{ hashFiles('mix.lock') }}
+          restore-keys: e2e-${{ runner.os }}-${{ matrix.broker }}-
 
-      # ---- Stages ----
-
-      - name: Stage — setup (docker compose up)
+      - name: setup (docker compose up)
         run: ./scripts/integration_e2e.sh setup
 
-      - name: Stage — gen-backend
+      - name: gen-backend (mix igniter.new --install soot)
         run: ./scripts/integration_e2e.sh gen-backend
 
-      - name: Stage — seed (PKI init + ash.setup + demo seed + device cert)
+      - name: seed (database, PKI, demo devices, ClickHouse tables, contract, broker config)
         run: ./scripts/integration_e2e.sh seed
 
-      - name: Stage — start-backend
+      - name: backend-tests (generated project's test suite)
+        run: ./scripts/integration_e2e.sh backend-tests
+
+      - name: start-backend
         run: ./scripts/integration_e2e.sh start-backend
 
-      - name: Stage — gen-device
+      - name: device-flow (enroll, contract, Arrow upload, read back from ClickHouse)
+        run: ./scripts/integration_e2e.sh device-flow
+
+      - name: broker-acl (generated rules enforced by the broker)
+        run: ./scripts/integration_e2e.sh broker-acl
+
+      - name: gen-device (mix igniter.new --install soot_device, host tests)
         run: ./scripts/integration_e2e.sh gen-device
 
-      - name: Stage — build-firmware
+      - name: build-firmware (qemu_aarch64)
         run: ./scripts/integration_e2e.sh build-firmware
 
-      - name: Stage — boot-and-test
-        run: ./scripts/integration_e2e.sh boot-and-test
-
-      # ---- Failure diagnostics ----
-
-      - name: Backend log (on failure)
+      - name: Backend log
         if: failure()
-        run: |
-          echo "::group::backend.log"
-          cat /tmp/soot_e2e/backend.log 2>/dev/null || echo "(no backend.log)"
-          echo "::endgroup::"
+        run: cat /tmp/soot_e2e/backend.log 2>/dev/null || echo "(no backend.log)"
 
-      - name: Service container logs (on failure)
+      - name: Service container logs
         if: failure()
         run: |
           for svc in soot_e2e_postgres soot_e2e_emqx soot_e2e_mosquitto soot_e2e_clickhouse; do
@@ -206,19 +135,6 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Generated backend tree (on failure)
-        if: failure()
-        run: |
-          echo "::group::backend tree"
-          (cd /tmp/soot_e2e/my_iot 2>/dev/null && find . -type f \
-              -not -path './deps/*' -not -path './_build/*' \
-              | head -100) || echo "(no backend dir)"
-          echo "::endgroup::"
-
-      # ---- Always: teardown (drop containers, leave caches alone) ----
-
       - name: Teardown
         if: always()
-        env:
-          SOOT_E2E_KEEP_TMP: "1"   # keep /tmp/soot_e2e so cache can persist
         run: ./scripts/integration_e2e.sh teardown

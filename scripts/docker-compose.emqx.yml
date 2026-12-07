@@ -4,24 +4,30 @@
 #   docker compose -f scripts/docker-compose.base.yml \
 #                  -f scripts/docker-compose.emqx.yml up -d --wait
 #
-# Anonymous-allow on plain TCP. Real ACLs / mTLS are out of scope for
-# this reproducer (see PROBLEMS.md → "E2E brokers run anonymous-allow").
+# The broker requires a username and password (built-in database; the
+# script creates the users over the REST API) and denies whatever no
+# authorization rule allows. The rules are pushed by the script with
+# `mix soot.broker.push_emqx`, authenticated with the API key in
+# `emqx_api_keys`.
 
 services:
   emqx:
-    image: emqx/emqx:5.8.0
+    image: ${EMQX_IMAGE:-emqx/emqx:6.3.3}
     container_name: soot_e2e_emqx
     environment:
-      EMQX_ALLOW_ANONYMOUS: "true"
-      EMQX_LOG__CONSOLE_HANDLER__LEVEL: warning
-      EMQX_DASHBOARD__DEFAULT_USERNAME: admin
-      EMQX_DASHBOARD__DEFAULT_PASSWORD: soot_e2e_admin
+      EMQX_LOG__CONSOLE__LEVEL: warning
+      EMQX_AUTHENTICATION__1__MECHANISM: password_based
+      EMQX_AUTHENTICATION__1__BACKEND: built_in_database
+      EMQX_AUTHENTICATION__1__USER_ID_TYPE: username
+      EMQX_AUTHORIZATION__NO_MATCH: deny
+      EMQX_API_KEY__BOOTSTRAP_FILE: /opt/emqx/etc/soot_e2e_api_keys
+    volumes:
+      - ./emqx_api_keys:/opt/emqx/etc/soot_e2e_api_keys:ro
     ports:
       - "127.0.0.1:${SOOT_E2E_MQTT_PORT:-1883}:1883"
-      - "127.0.0.1:${SOOT_E2E_MQTTS_PORT:-8883}:8883"
       - "127.0.0.1:${SOOT_E2E_EMQX_DASH_PORT:-18083}:18083"
     healthcheck:
       test: ["CMD", "/opt/emqx/bin/emqx", "ctl", "status"]
-      interval: 10s
+      interval: 5s
       timeout: 5s
-      retries: 12
+      retries: 24

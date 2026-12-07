@@ -1,60 +1,55 @@
 #!/usr/bin/env bash
-# End-to-end integration reproducer for the Soot framework.
+# End-to-end integration test for the Soot framework.
 #
-# This script is the body of the GHA `integration.yml` workflow and
-# the developer's local reproducer. It executes the README's
-# Quickstart literally — single-step backend
-# (`mix igniter.new --with phx.new --install db_connection@2.9.0,
-# soot@github:...`), `mix ash.setup`, then the device-side
-# (`mix igniter.new --with nerves.new` then a separate
-# `mix igniter.install soot_device@github:...` so we can pass the
-# baked-in bootstrap cert from the seed stage) — so an evaluator
-# following the README ends up at the same place CI does.
-# **No path-deps**, no `mix.exs` patching: if the README's commands
-# fail, CI fails too. That's the whole point.
-#
-# Each stage is independently runnable so a developer can iterate on
-# one piece without rerunning the whole pipeline.
+# Body of `.github/workflows/integration.yml` and the local reproducer.
+# It runs the commands of the README's Quickstart against real
+# Postgres, ClickHouse and an MQTT broker (EMQX or Mosquitto), then
+# drives the generated backend with the real device runtime.
 #
 #   ./scripts/integration_e2e.sh [stage]
 #
-# Stages (run in order with `all` or invoke individually):
+# Stages (`all` runs them in this order):
 #
-#   setup          docker compose up + verify tooling
-#   gen-backend    mix igniter.new --with phx.new --install db_connection@...,soot@github:...
-#   seed           ash_pki.init + ash.setup + soot.seed --demo
-#   start-backend  mix phx.server in background, wait for /
-#   gen-device     mix igniter.new --with nerves.new + mix igniter.install soot_device@github:...
+#   setup          docker compose up (postgres, clickhouse, broker)
+#   gen-backend    mix igniter.new my_iot --with phx.new --install gettext@1.0.2,soot@...
+#   seed           ash.setup, ash_pki.init, soot.seed --demo,
+#                  soot_telemetry.migrate (ClickHouse tables),
+#                  soot.contracts.build, soot.broker.gen_config
+#   backend-tests  mix soot.gen.phoenix_test + mix test in the generated app
+#   start-backend  mix phx.server in the background
+#   device-flow    scripts/e2e_device.exs: enroll, fetch the contract,
+#                  upload Arrow batches, read them back from ClickHouse
+#   broker-acl     load the generated ACL into the broker and check that
+#                  a device reaches its own topics and nobody else's
+#   gen-device     mix igniter.new my_device --with nerves.new
+#                  --install soot_device@..., then its host test suite
 #   build-firmware MIX_TARGET=qemu_aarch64 mix firmware
-#   boot-and-test  Boot QEMU + run the E2E ExUnit assertions
-#   stop-backend   Kill the running backend
-#   teardown       docker compose down -v + rm tmp dirs
-#   all            All of the above in order
+#   stop-backend   stop the background backend
+#   teardown       docker compose down -v, remove the working directory
 #
-# Environment overrides (all optional):
+# What is not covered: the firmware is built but not booted, and the
+# brokers authenticate test users by password rather than by client
+# certificate (see docs/INTEGRATION-SPEC.md).
 #
-#   SOOT_E2E_TMP        Working dir for generated projects.
-#                       Default: /tmp/soot_e2e
-#   SOOT_E2E_BROKER     emqx (default) or mosquitto. Selects which
-#                       broker overlay docker-compose pulls in.
-#   SOOT_E2E_REF        Git ref for the soot meta-package. Used for
-#                       `--install soot@github:soot-iot/soot[@ref]`.
-#                       Default: main.
-#   SOOT_DEVICE_E2E_REF Git ref for soot_device. Default: main.
-#   SKIP_FIRMWARE       Set to 1 to skip the firmware build + QEMU
-#                       boot-and-test stages. Useful when iterating
-#                       on the backend half locally.
+# Environment (all optional):
 #
-# Service ports default to README-aligned values (5432, 8123, 1883,
-# 4000). Override via SOOT_E2E_*_PORT when coexisting with other
-# instances on the host — but note that a non-default Postgres port
-# means you'll need to patch the generated `config/dev.exs` yourself,
-# which the README does not document.
+#   SOOT_E2E_TMP          working directory. Default /tmp/soot_e2e
+#   SOOT_E2E_BROKER       emqx (default) or mosquitto
+#   SOOT_E2E_REF          git ref of soot to install. Default main
+#   SOOT_E2E_SOOT_SOURCE  igniter source for soot, overriding the ref,
+#                         e.g. path:/abs/checkout to test unpushed changes
+#   SOOT_DEVICE_E2E_REF   git ref of soot_device. Default main
+#   SOOT_DEVICE_PROTOCOL_E2E_REF  git ref of soot_device_protocol used by
+#                         the device-flow stage. Default main
+#   SKIP_FIRMWARE         1 skips gen-device and build-firmware in `all`
+#   SOOT_E2E_KEEP_TMP     1 keeps the working directory on teardown
+#   SOOT_E2E_*_PORT       host ports: POSTGRES (5432), CH_HTTP (8123),
+#                         CH_TCP (9000), MQTT (1883), EMQX_DASH (18083),
+#                         BACKEND (4000), DEVICE (4443)
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SOOT_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 TMP="${SOOT_E2E_TMP:-/tmp/soot_e2e}"
 BACKEND_DIR="$TMP/my_iot"
@@ -70,44 +65,65 @@ case "$BROKER" in
 esac
 
 SOOT_REF="${SOOT_E2E_REF:-main}"
+SOOT_SOURCE="${SOOT_E2E_SOOT_SOURCE:-github:soot-iot/soot@$SOOT_REF}"
 SOOT_DEVICE_REF="${SOOT_DEVICE_E2E_REF:-main}"
 
-# Service ports — default to the values the README's Quickstart
-# assumes. Override only when coexisting with other instances on
-# the host (and accept the patch-your-own-config caveat above).
 export SOOT_E2E_POSTGRES_PORT="${SOOT_E2E_POSTGRES_PORT:-5432}"
 export SOOT_E2E_MQTT_PORT="${SOOT_E2E_MQTT_PORT:-1883}"
-export SOOT_E2E_MQTTS_PORT="${SOOT_E2E_MQTTS_PORT:-8883}"
 export SOOT_E2E_EMQX_DASH_PORT="${SOOT_E2E_EMQX_DASH_PORT:-18083}"
 export SOOT_E2E_CH_HTTP_PORT="${SOOT_E2E_CH_HTTP_PORT:-8123}"
 export SOOT_E2E_CH_TCP_PORT="${SOOT_E2E_CH_TCP_PORT:-9000}"
-# ClickHouse credentials — must match the user/password the compose
-# file at scripts/docker-compose.base.yml provisions. The backend
-# release reads these via runtime.exs (`SOOT_CH_USER` / `_PASSWORD` /
-# `_URL`) thanks to the patch in `mix soot.install`. Default user is
-# `soot` / `soot` to match the compose; override here if the operator
-# is reusing a pre-existing ClickHouse instance.
-export SOOT_E2E_CH_USER="${SOOT_E2E_CH_USER:-soot}"
-export SOOT_E2E_CH_PASSWORD="${SOOT_E2E_CH_PASSWORD:-soot}"
 export SOOT_E2E_BACKEND_PORT="${SOOT_E2E_BACKEND_PORT:-4000}"
+export SOOT_E2E_DEVICE_PORT="${SOOT_E2E_DEVICE_PORT:-4443}"
 
-# Runtime-knob aliases that `runtime.exs` reads via System.get_env/2.
-# Exported globally (not just for `mix phx.server`) because every mix
-# task in the seed stage — `mix ash_pki.init`, `mix ash.setup`,
-# `mix soot.seed`, `mix ash_pki.gen.cert` — boots the application,
-# which boots `SootTelemetry.Writer.ClickHouse`. Without these the
-# writer falls back to `default` / "" and CH refuses the connection
-# before the actual seed work starts.
-export SOOT_CH_URL="${SOOT_CH_URL:-http://localhost:$SOOT_E2E_CH_HTTP_PORT}"
-export SOOT_CH_USER="${SOOT_CH_USER:-$SOOT_E2E_CH_USER}"
-export SOOT_CH_PASSWORD="${SOOT_CH_PASSWORD:-$SOOT_E2E_CH_PASSWORD}"
+# ClickHouse user and database as provisioned by docker-compose.base.yml.
+CH_USER=soot
+CH_PASSWORD=soot
+CH_DATABASE=telemetry
 
-COMPOSE_BASE="$SOOT_REPO/scripts/docker-compose.base.yml"
-COMPOSE_BROKER="$SOOT_REPO/scripts/docker-compose.$BROKER.yml"
-COMPOSE_ARGS=(-f "$COMPOSE_BASE" -f "$COMPOSE_BROKER")
+# What the generated backend's config/runtime.exs reads. Exported for
+# every mix task in the generated app, not only the server: they all
+# boot the application, which starts the ClickHouse writer.
+export SOOT_CH_URL="http://localhost:$SOOT_E2E_CH_HTTP_PORT"
+export SOOT_CH_USER="$CH_USER"
+export SOOT_CH_PASSWORD="$CH_PASSWORD"
+export SOOT_CH_DATABASE="$CH_DATABASE"
+export SOOT_DEVICE_PORT="$SOOT_E2E_DEVICE_PORT"
+
+# EMQX REST API key, provisioned from scripts/emqx_api_keys.
+EMQX_URL="http://localhost:$SOOT_E2E_EMQX_DASH_PORT"
+EMQX_KEY=soot_e2e
+EMQX_SECRET=soot_e2e_secret
+
+# MQTT test users. The generated ACL takes the username as the tenant
+# and the client id as the device.
+BACKEND_USER=backend
+BACKEND_PASSWORD=backend-secret
+DEVICE_PASSWORD=device-secret
+OTHER_TENANT=00000000-0000-4000-8000-00000000beef
+
+# Explicit project name: the default (the compose files' directory name,
+# `scripts`) is shared with any other checkout that keeps compose files
+# in a `scripts/` directory.
+COMPOSE_ARGS=(-p soot_e2e -f "$SCRIPT_DIR/docker-compose.base.yml" -f "$SCRIPT_DIR/docker-compose.$BROKER.yml")
+BROKER_CONTAINER="soot_e2e_$BROKER"
+
+STREAMS=(MyIot.Telemetry.Cpu MyIot.Telemetry.Memory MyIot.Telemetry.Disk MyIot.Telemetry.OutdoorTemperature)
+SHADOW=MyIot.Devices.DeviceShadow
 
 log()  { printf '[soot-e2e %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 fail() { log "FAIL: $*"; exit 1; }
+
+stream_args() { printf -- '--stream %s ' "${STREAMS[@]}"; }
+
+psql_value() {
+  PGPASSWORD=postgres psql -h 127.0.0.1 -p "$SOOT_E2E_POSTGRES_PORT" -U postgres -d my_iot_dev -tAc "$1"
+}
+
+clickhouse_client() {
+  docker exec -i soot_e2e_clickhouse clickhouse-client \
+    --user "$CH_USER" --password "$CH_PASSWORD" --database "$CH_DATABASE" "$@"
+}
 
 # --------------------------------------------------------------------
 # setup
@@ -115,194 +131,131 @@ fail() { log "FAIL: $*"; exit 1; }
 stage_setup() {
   log "=== setup (broker=$BROKER) ==="
 
-  for tool in mix elixir docker qemu-system-aarch64; do
+  for tool in mix elixir docker psql curl; do
     command -v "$tool" >/dev/null || fail "missing tool: $tool"
   done
 
   mkdir -p "$TMP"
 
-  # Pre-flight: refuse to start if any host port we need is already
-  # listening. We bind to localhost in the compose file, but docker
-  # still fails the bind in a noisy way. Surfacing it here with the
-  # exact override knob is friendlier.
   check_port() {
     local port="$1" name="$2" override="$3"
-    if (echo > /dev/tcp/127.0.0.1/$port) 2>/dev/null; then
+    if (echo > "/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
       fail "port $port ($name) already in use; export $override=<free port> and re-run"
     fi
   }
-  check_port "$SOOT_E2E_POSTGRES_PORT"  "postgres"   "SOOT_E2E_POSTGRES_PORT"
-  check_port "$SOOT_E2E_MQTT_PORT"      "mqtt"       "SOOT_E2E_MQTT_PORT"
-  check_port "$SOOT_E2E_CH_HTTP_PORT"   "clickhouse" "SOOT_E2E_CH_HTTP_PORT"
-  check_port "$SOOT_E2E_CH_TCP_PORT"    "clickhouse" "SOOT_E2E_CH_TCP_PORT"
+  check_port "$SOOT_E2E_POSTGRES_PORT" "postgres"   "SOOT_E2E_POSTGRES_PORT"
+  check_port "$SOOT_E2E_MQTT_PORT"     "mqtt"       "SOOT_E2E_MQTT_PORT"
+  check_port "$SOOT_E2E_CH_HTTP_PORT"  "clickhouse" "SOOT_E2E_CH_HTTP_PORT"
+  check_port "$SOOT_E2E_CH_TCP_PORT"   "clickhouse" "SOOT_E2E_CH_TCP_PORT"
 
-  log "starting docker services (postgres, $BROKER, clickhouse)"
+  log "starting docker services (postgres, clickhouse, $BROKER)"
   docker compose "${COMPOSE_ARGS[@]}" up -d --wait
 
-  log "waiting for postgres on $SOOT_E2E_POSTGRES_PORT"
-  for _ in $(seq 1 30); do
-    docker exec soot_e2e_postgres pg_isready -U postgres >/dev/null 2>&1 && break
-    sleep 1
-  done
+  if [[ "$BROKER" == emqx ]]; then
+    log "waiting for the EMQX REST API"
+    for _ in $(seq 1 60); do
+      curl -sf -u "$EMQX_KEY:$EMQX_SECRET" "$EMQX_URL/api/v5/authorization/sources" >/dev/null && break
+      sleep 1
+    done
+  fi
 
-  case "$BROKER" in
-    emqx)
-      log "waiting for emqx (dashboard $SOOT_E2E_EMQX_DASH_PORT)"
-      for _ in $(seq 1 30); do
-        curl -sf -u admin:soot_e2e_admin "http://localhost:$SOOT_E2E_EMQX_DASH_PORT/api/v5/status" >/dev/null && break
-        sleep 1
-      done
-      ;;
-    mosquitto)
-      log "waiting for mosquitto (mqtt port $SOOT_E2E_MQTT_PORT)"
-      for _ in $(seq 1 30); do
-        if (echo > /dev/tcp/127.0.0.1/$SOOT_E2E_MQTT_PORT) 2>/dev/null; then
-          break
-        fi
-        sleep 1
-      done
-      ;;
-  esac
-
-  log "waiting for clickhouse (http $SOOT_E2E_CH_HTTP_PORT)"
-  for _ in $(seq 1 30); do
-    curl -sf "http://localhost:$SOOT_E2E_CH_HTTP_PORT/ping" >/dev/null && break
-    sleep 1
-  done
-
-  log "services up (broker=$BROKER)"
+  log "services up"
 }
 
 # --------------------------------------------------------------------
-# gen-backend — README Quickstart, verbatim (single-step form)
+# gen-backend: README "Quickstart", first command
 # --------------------------------------------------------------------
-# As of soot c71b037, the README Quickstart collapses to a single
-# `mix igniter.new` invocation. `soot.install` declares
-# `:ash_postgres` in `info.installs`, so igniter pulls it in before
-# the compose chain reaches `ash_postgres.install`. The only pin
-# the operator still has to type on the CLI is `db_connection@2.9.0`
-# — that one cannot move inside `soot.install` because the conflict
-# (`:ch` requires `~> 2.9.0`, phx.new locks `2.10.0` via Postgrex)
-# is hit at `mix deps.get` *before* soot is fetched. Drop the pin
-# once `:ch` widens upstream.
 stage_gen_backend() {
   log "=== gen-backend ==="
 
   rm -rf "$BACKEND_DIR"
-  mkdir -p "$(dirname "$BACKEND_DIR")"
-  cd "$(dirname "$BACKEND_DIR")"
+  mkdir -p "$TMP"
+  cd "$TMP"
 
-  log "mix igniter.new $(basename "$BACKEND_DIR") --with phx.new --install db_connection@2.9.0,soot@github:soot-iot/soot@$SOOT_REF"
-  mix igniter.new "$(basename "$BACKEND_DIR")" \
+  log "mix igniter.new my_iot --with phx.new --install gettext@1.0.2,soot@$SOOT_SOURCE --yes"
+  mix igniter.new my_iot \
       --with phx.new \
-      --with-args="--database postgres" \
-      --install "db_connection@2.9.0,soot@github:soot-iot/soot@$SOOT_REF" \
+      --install "gettext@1.0.2,soot@$SOOT_SOURCE" \
       --yes
 
   cd "$BACKEND_DIR"
 
-  # If any service port has been overridden away from its README
-  # default, patch the generated dev.exs/test.exs so ash.setup,
-  # phx.server, etc. actually reach the docker-compose services.
-  # No-op when the user accepts the defaults (CI, README evaluators).
   if [[ "$SOOT_E2E_POSTGRES_PORT" != "5432" ]]; then
-    log "patching config/dev.exs + test.exs for non-default Postgres port $SOOT_E2E_POSTGRES_PORT"
-    patch_backend_postgres_port
+    log "pointing config/dev.exs and config/test.exs at Postgres port $SOOT_E2E_POSTGRES_PORT"
+    sed -i "s/hostname: \"localhost\",/hostname: \"localhost\",\n  port: $SOOT_E2E_POSTGRES_PORT,/" \
+        config/dev.exs config/test.exs
   fi
-}
 
-# Patches the generated Phoenix project's `config/{dev,test}.exs` to
-# add `port: $SOOT_E2E_POSTGRES_PORT` to the Repo config block.
-# Idempotent: if a `port:` line already exists (any value), replaces
-# its value; otherwise injects one after the `hostname:` line.
-patch_backend_postgres_port() {
-  python3 - <<EOF
-import pathlib
-import re
-
-pg_port = "$SOOT_E2E_POSTGRES_PORT"
-
-for env in ("dev.exs", "test.exs"):
-    path = pathlib.Path("config") / env
-    if not path.exists():
-        continue
-
-    lines = path.read_text().splitlines(keepends=True)
-
-    # Look for an existing non-comment \`port:\` line. If found,
-    # replace its value in place and we're done. Otherwise insert
-    # a new \`port:\` line right after the first \`hostname:\` line.
-    has_port = any(
-        line.lstrip().startswith('port:')
-        for line in lines
-        if not line.lstrip().startswith('#')
-    )
-
-    out = []
-    if has_port:
-        seen = False
-        for line in lines:
-            stripped = line.lstrip()
-            if not stripped.startswith('#') and stripped.startswith('port:'):
-                if not seen:
-                    indent = line[:len(line) - len(stripped)]
-                    out.append(indent + 'port: ' + pg_port + ',\n')
-                    seen = True
-                # drop duplicate port: lines (defensive)
-            else:
-                out.append(line)
-    else:
-        injected = False
-        for line in lines:
-            out.append(line)
-            stripped = line.lstrip()
-            if (not injected
-                and not stripped.startswith('#')
-                and stripped.startswith('hostname:')):
-                indent = line[:len(line) - len(stripped)]
-                out.append(indent + 'port: ' + pg_port + ',\n')
-                injected = True
-
-    path.write_text(''.join(out))
-EOF
+  log "mix compile --warnings-as-errors (generated project)"
+  mix compile --warnings-as-errors
 }
 
 # --------------------------------------------------------------------
-# seed — README §"app schema migrations" + demo seed
+# seed: the rest of the README Quickstart
 # --------------------------------------------------------------------
 stage_seed() {
   log "=== seed ==="
   cd "$BACKEND_DIR"
 
-  log "mix ash_pki.init --out priv/pki"
-  mix ash_pki.init --out priv/pki
-
-  # `mix ash.setup` composes `ash_postgres.create` (creates the DB)
-  # and `ash_postgres.migrate` (runs migrations). The first migration
-  # is the extensions migration generated from the consumer Repo's
-  # `installed_extensions/0` callback — `["ash-functions", "citext"]`
-  # after `soot.install` runs against a fresh project — so the
-  # `CREATE EXTENSION IF NOT EXISTS "citext"` runs before any
-  # users-with-citext migration. Previously the script pre-ran
-  # `CREATE EXTENSION citext` via psql to work around a marker-skip
-  # bug in `soot.install` that left the consumer Repo missing
-  # `citext` in `installed_extensions/0`. Bug fixed in soot
-  # `installer/citext-extension`; the workaround is no longer needed.
   log "mix ash.setup"
   mix ash.setup
+
+  log "mix ash_pki.init --out priv/pki"
+  mix ash_pki.init --out priv/pki
+  split_glued_pem_bundles
 
   log "mix soot.seed --demo"
   mix soot.seed --demo
 
-  log "mix ash_pki.gen.cert (bootstrap cert for the demo device)"
-  mix ash_pki.gen.cert \
-      --issuer intermediate \
-      --subject "/CN=demo-device-001" \
-      --name demo-device-001
+  log "mix soot_telemetry.migrate"
+  mix soot_telemetry.migrate
+  [[ "$(clickhouse_client -q "SELECT count() FROM system.tables WHERE database = '$CH_DATABASE' AND name LIKE 'telemetry_%'")" == "${#STREAMS[@]}" ]] \
+    || fail "mix soot_telemetry.migrate did not create the ${#STREAMS[@]} telemetry tables in ClickHouse database $CH_DATABASE"
+
+  log "mix soot.contracts.build"
+  # shellcheck disable=SC2046
+  mix soot.contracts.build --signing-ca intermediate --mqtt "$SHADOW" $(stream_args)
+
+  log "mix soot.broker.gen_config"
+  mix soot.broker.gen_config --out priv/broker --resource "$SHADOW" --backend-user "$BACKEND_USER"
+
+  [[ "$(psql_value "SELECT count(*) FROM devices WHERE state = 'bootstrapped'")" == "5" ]] \
+    || fail "expected 5 bootstrapped demo devices in Postgres"
+  [[ -s priv/pki/devices/DEMO-0001/enrollment_token ]] \
+    || fail "soot.seed --demo did not write enrollment material"
+}
+
+# `mix ash_pki.init` (ash_pki) writes server_chain.pem and
+# trust_bundle.pem by concatenating two PEM blocks; with a Postgres
+# data layer the stored PEM has no trailing newline, the blocks end up
+# on one line (`-----END CERTIFICATE----------BEGIN CERTIFICATE-----`)
+# and TLS libraries read only the first certificate. Split them again
+# until ash_pki writes a separator. No-op on well-formed files.
+split_glued_pem_bundles() {
+  for file in priv/pki/server_chain.pem priv/pki/trust_bundle.pem; do
+    if grep -q -- '-----END CERTIFICATE----------BEGIN CERTIFICATE-----' "$file"; then
+      log "WORKAROUND: splitting glued PEM blocks in $file"
+      sed -i 's/-----END CERTIFICATE----------BEGIN CERTIFICATE-----/-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----/' "$file"
+    fi
+  done
 }
 
 # --------------------------------------------------------------------
-# start-backend
+# backend-tests: the generated project's own tests
+# --------------------------------------------------------------------
+stage_backend_tests() {
+  log "=== backend-tests ==="
+  cd "$BACKEND_DIR"
+
+  log "mix soot.gen.phoenix_test --yes"
+  mix soot.gen.phoenix_test --yes
+
+  log "mix test (generated project, including the phoenix_test suite)"
+  MIX_ENV=test mix test --include phoenix_test
+}
+
+# --------------------------------------------------------------------
+# start-backend / stop-backend
 # --------------------------------------------------------------------
 stage_start_backend() {
   log "=== start-backend ==="
@@ -313,38 +266,41 @@ stage_start_backend() {
     return 0
   fi
 
-  # ClickHouse runs with non-default credentials in the compose file.
-  # Thread the matching SOOT_CH_* vars into the backend environment so
-  # `SootTelemetry.Writer.ClickHouse` (configured via the runtime.exs
-  # block planted by `mix soot.install`) authenticates against the
-  # local cluster instead of falling back to user `default` with an
-  # empty password.
-  log "starting backend (mix phx.server, PORT=$SOOT_E2E_BACKEND_PORT)"
-  PORT="$SOOT_E2E_BACKEND_PORT" \
-    SOOT_CH_URL="http://localhost:$SOOT_E2E_CH_HTTP_PORT" \
-    SOOT_CH_USER="$SOOT_E2E_CH_USER" \
-    SOOT_CH_PASSWORD="$SOOT_E2E_CH_PASSWORD" \
-    nohup mix phx.server >"$BACKEND_LOG" 2>&1 &
+  log "mix phx.server (http :$SOOT_E2E_BACKEND_PORT, device https :$SOOT_E2E_DEVICE_PORT)"
+  PORT="$SOOT_E2E_BACKEND_PORT" nohup mix phx.server >"$BACKEND_LOG" 2>&1 &
   echo $! > "$BACKEND_PIDFILE"
 
-  # We can't hit /.well-known/soot/contract from the host without a
-  # client cert — it's behind the :device_mtls pipeline. Probe `/`
-  # instead, which lives on the :browser pipeline and 200s once the
-  # endpoint is listening. The actual contract endpoint is exercised
-  # from inside QEMU later.
-  log "waiting for backend on :$SOOT_E2E_BACKEND_PORT (probing /)"
-  for _ in $(seq 1 60); do
-    code="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$SOOT_E2E_BACKEND_PORT/" 2>/dev/null || echo '')"
+  for _ in $(seq 1 120); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$SOOT_E2E_BACKEND_PORT/" 2>/dev/null || true)"
     if [[ "$code" =~ ^[23] ]]; then
-      log "backend up (pid $(cat "$BACKEND_PIDFILE"), HTTP $code)"
+      log "backend up (pid $(cat "$BACKEND_PIDFILE"))"
+      check_backend_surface
       return 0
     fi
     sleep 1
   done
 
-  log "backend log tail:"
   tail -50 "$BACKEND_LOG" >&2 || true
-  fail "backend did not respond within 60s"
+  fail "backend did not respond within 120s"
+}
+
+# What the README says about the running app, checked from outside.
+check_backend_surface() {
+  local base="http://localhost:$SOOT_E2E_BACKEND_PORT"
+  local device="https://localhost:$SOOT_E2E_DEVICE_PORT"
+  local ca="$BACKEND_DIR/priv/pki/root_ca.pem"
+  local code
+
+  code="$(curl -s -o /dev/null -w '%{http_code}' "$base/sign-in")"
+  [[ "$code" == 200 ]] || fail "GET /sign-in answered $code, expected 200"
+
+  code="$(curl -s -o /dev/null -w '%{http_code}' "$base/admin")"
+  [[ "$code" == 302 ]] || fail "GET /admin without a session answered $code, expected a 302 to sign-in"
+
+  code="$(curl -s -o /dev/null -w '%{http_code}' --cacert "$ca" "$device/.well-known/soot/contract")"
+  [[ "$code" == 403 ]] || fail "contract endpoint without a client certificate answered $code, expected 403"
+
+  log "backend surface ok: /sign-in 200, /admin 302, device listener refuses clients without a certificate"
 }
 
 stage_stop_backend() {
@@ -352,7 +308,6 @@ stage_stop_backend() {
   if [[ -f "$BACKEND_PIDFILE" ]]; then
     pid="$(cat "$BACKEND_PIDFILE")"
     if kill -0 "$pid" 2>/dev/null; then
-      log "killing backend pid $pid"
       kill "$pid" || true
       sleep 1
       kill -9 "$pid" 2>/dev/null || true
@@ -362,50 +317,158 @@ stage_stop_backend() {
 }
 
 # --------------------------------------------------------------------
-# gen-device — README "Device-side Quickstart", with bootstrap-cert
-# baking
+# device-flow: enrollment through ClickHouse with the device runtime
 # --------------------------------------------------------------------
-# The README's device-side quickstart does the install in one step:
-#
-#     mix igniter.new my_device --with nerves.new \
-#         --with-args="--target qemu_aarch64" \
-#         --install soot_device@github:soot-iot/soot_device --yes
-#
-# We split into two steps so we can pass `--bootstrap-cert` /
-# `--bootstrap-key` to the soot_device.install task — those flags
-# bake the demo cert from the seed stage into the firmware's
-# rootfs_overlay so the device can actually authenticate against
-# the mTLS-protected backend during boot-and-test. The README
-# version skips baking (and so wouldn't reach the backend); that
-# divergence is the only gap from running the README literally.
+stage_device_flow() {
+  log "=== device-flow ==="
+  local serial=DEMO-0001
+
+  SOOT_E2E_DEVICE_URL="https://localhost:$SOOT_E2E_DEVICE_PORT" \
+  SOOT_E2E_DEVICE_DIR="$BACKEND_DIR/priv/pki/devices/$serial" \
+  SOOT_E2E_TRUST_DIR="$BACKEND_DIR/priv/pki" \
+  SOOT_E2E_CH_URL="http://$CH_USER:$CH_PASSWORD@localhost:$SOOT_E2E_CH_HTTP_PORT" \
+  SOOT_E2E_CH_DATABASE="$CH_DATABASE" \
+  SOOT_E2E_DEVICE_STORAGE="$TMP" \
+    elixir "$SCRIPT_DIR/e2e_device.exs"
+
+  local state
+  state="$(psql_value "SELECT state FROM devices WHERE serial = '$serial'")"
+  [[ "$state" == operational ]] || fail "device $serial is '$state' in Postgres, expected operational"
+
+  local with_cert
+  with_cert="$(psql_value "SELECT count(*) FROM devices WHERE serial = '$serial' AND operational_certificate_id IS NOT NULL")"
+  [[ "$with_cert" == 1 ]] || fail "device $serial has no operational certificate on file"
+
+  log "device $serial is operational in Postgres"
+}
+
+# --------------------------------------------------------------------
+# broker-acl: the generated rules, enforced by the real broker
+# --------------------------------------------------------------------
+mqtt_client() {
+  # Runs mosquitto_pub / mosquitto_sub inside the broker's network namespace.
+  docker run --rm --network "container:$BROKER_CONTAINER" \
+    "${MOSQUITTO_IMAGE:-eclipse-mosquitto:2.1.4-alpine}" "$@"
+}
+
+# listen <user> <password> <clientid> <topic> <outfile>: wait up to 6s for one message.
+listen() {
+  mqtt_client mosquitto_sub -h 127.0.0.1 -p 1883 -u "$1" -P "$2" -i "$3" -t "$4" -q 1 -C 1 -W 6 \
+    > "$5" 2>/dev/null &
+}
+
+publish() {
+  mqtt_client mosquitto_pub -h 127.0.0.1 -p 1883 -u "$1" -P "$2" -i "$3" -t "$4" -m "$5" -q 1 \
+    >/dev/null 2>&1 || true
+}
+
+# expect <delivered|blocked> <label> <sub user> <sub pw> <sub clientid> <pub user> <pub pw> <pub clientid> <topic>
+expect() {
+  local want="$1" label="$2" out payload
+  out="$(mktemp "$TMP/mqtt.XXXXXX")"
+  payload="e2e-$RANDOM-$RANDOM"
+
+  listen "$3" "$4" "$5" "$9" "$out"
+  local sub=$!
+  sleep 2
+  publish "$6" "$7" "$8" "$9" "$payload"
+  wait "$sub" 2>/dev/null || true
+
+  local got=blocked
+  grep -q "$payload" "$out" && got=delivered
+  rm -f "$out"
+
+  [[ "$got" == "$want" ]] || fail "broker ACL: $label: expected $want, was $got"
+  log "  ok ($want): $label"
+}
+
+provision_broker() {
+  local tenant="$1" pair code
+  cd "$BACKEND_DIR"
+
+  case "$BROKER" in
+    emqx)
+      for pair in "$BACKEND_USER:$BACKEND_PASSWORD" "$tenant:$DEVICE_PASSWORD" "$OTHER_TENANT:$DEVICE_PASSWORD"; do
+        code="$(curl -s -o /dev/null -w '%{http_code}' -u "$EMQX_KEY:$EMQX_SECRET" \
+          -H 'content-type: application/json' \
+          -d "{\"user_id\":\"${pair%%:*}\",\"password\":\"${pair#*:}\"}" \
+          "$EMQX_URL/api/v5/authentication/password_based%3Abuilt_in_database/users")"
+        [[ "$code" == 201 || "$code" == 409 ]] || fail "could not create EMQX user ${pair%%:*} (HTTP $code)"
+      done
+
+      log "mix soot.broker.push_emqx"
+      mix soot.broker.push_emqx --url "$EMQX_URL" --api-key "$EMQX_KEY" --api-secret "$EMQX_SECRET"
+
+      curl -sf -u "$EMQX_KEY:$EMQX_SECRET" "$EMQX_URL/api/v5/authorization/sources/file" \
+        | grep -q 'shadow/reported' || fail "EMQX file authorization source does not hold the pushed rules"
+      ;;
+    mosquitto)
+      log "installing priv/broker/mosquitto.acl and the test users, then SIGHUP"
+      docker cp priv/broker/mosquitto.acl "$BROKER_CONTAINER:/mosquitto/config/acl"
+      for pair in "$BACKEND_USER:$BACKEND_PASSWORD" "$tenant:$DEVICE_PASSWORD" "$OTHER_TENANT:$DEVICE_PASSWORD"; do
+        docker exec "$BROKER_CONTAINER" mosquitto_passwd -b /mosquitto/config/passwd "${pair%%:*}" "${pair#*:}"
+      done
+      docker exec "$BROKER_CONTAINER" sh -c \
+        'chown mosquitto:mosquitto /mosquitto/config/acl /mosquitto/config/passwd && chmod 0600 /mosquitto/config/acl /mosquitto/config/passwd && kill -HUP 1'
+      sleep 1
+      ;;
+  esac
+}
+
+stage_broker_acl() {
+  log "=== broker-acl ($BROKER) ==="
+
+  local tenant d1 d2
+  tenant="$(psql_value "SELECT id FROM tenants WHERE slug = 'default'")"
+  d1="$(psql_value "SELECT id FROM devices WHERE serial = 'DEMO-0001'")"
+  d2="$(psql_value "SELECT id FROM devices WHERE serial = 'DEMO-0002'")"
+  [[ -n "$tenant" && -n "$d1" && -n "$d2" ]] || fail "tenant / device ids not found in Postgres"
+
+  provision_broker "$tenant"
+
+  local own="tenants/$tenant/devices/$d1/shadow"
+  local sibling="tenants/$tenant/devices/$d2/shadow"
+  local foreign="tenants/$OTHER_TENANT/devices/$d1/shadow"
+  local B=("$BACKEND_USER" "$BACKEND_PASSWORD" "e2e-backend")
+  local D1=("$tenant" "$DEVICE_PASSWORD" "$d1")
+  local D2=("$tenant" "$DEVICE_PASSWORD" "$d2")
+  local X=("$OTHER_TENANT" "$DEVICE_PASSWORD" "$d1")
+
+  if mqtt_client mosquitto_pub -h 127.0.0.1 -p 1883 -i anonymous -t "$own/reported" -m x -q 1 >/dev/null 2>&1; then
+    fail "broker ACL: a client without credentials was allowed to connect and publish"
+  fi
+  log "  ok (refused): client without credentials"
+
+  expect delivered "device publishes its own reported state"            "${B[@]}"  "${D1[@]}" "$own/reported"
+  expect blocked   "device publishes another device's reported state"   "${B[@]}"  "${D1[@]}" "$sibling/reported"
+  expect blocked   "device publishes under another tenant"              "${B[@]}"  "${D1[@]}" "$foreign/reported"
+  expect blocked   "device publishes to a topic no resource declares"   "${B[@]}"  "${D1[@]}" "tenants/$tenant/devices/$d1/undeclared"
+  expect delivered "device receives its own desired state"              "${D1[@]}" "${B[@]}"  "$own/desired"
+  expect blocked   "device subscribes to another device's desired state" "${D2[@]}" "${B[@]}" "$own/desired"
+  expect blocked   "another tenant's client with the same client id subscribes" "${X[@]}" "${B[@]}" "$own/desired"
+  expect blocked   "device publishes its own desired state (the backend's direction)" "${B[@]}" "${D1[@]}" "$own/desired"
+}
+
+# --------------------------------------------------------------------
+# gen-device: README "Device-side Quickstart"
+# --------------------------------------------------------------------
 stage_gen_device() {
   log "=== gen-device ==="
 
   rm -rf "$DEVICE_DIR"
-  mkdir -p "$(dirname "$DEVICE_DIR")"
-  cd "$(dirname "$DEVICE_DIR")"
+  mkdir -p "$TMP"
+  cd "$TMP"
 
-  log "step 1: mix igniter.new $(basename "$DEVICE_DIR") --with nerves.new --with-args=\"--target qemu_aarch64\""
-  mix igniter.new "$(basename "$DEVICE_DIR")" \
+  log "mix igniter.new my_device --with nerves.new --install soot_device@github:soot-iot/soot_device@$SOOT_DEVICE_REF --yes"
+  mix igniter.new my_device \
       --with nerves.new \
-      --with-args="--target qemu_aarch64" \
+      --install "soot_device@github:soot-iot/soot_device@$SOOT_DEVICE_REF" \
       --yes
 
   cd "$DEVICE_DIR"
 
-  bootstrap_pem="$BACKEND_DIR/priv/pki/demo-device-001.cert.pem"
-  bootstrap_key="$BACKEND_DIR/priv/pki/demo-device-001.key.pem"
-
-  if [[ -f "$bootstrap_pem" && -f "$bootstrap_key" ]]; then
-    log "step 2: mix igniter.install soot_device@github:soot-iot/soot_device@$SOOT_DEVICE_REF (with baked bootstrap cert)"
-    mix igniter.install "soot_device@github:soot-iot/soot_device@$SOOT_DEVICE_REF" \
-        --bootstrap-cert "$bootstrap_pem" \
-        --bootstrap-key  "$bootstrap_key" \
-        --yes
-  else
-    log "step 2: mix igniter.install soot_device@github:soot-iot/soot_device@$SOOT_DEVICE_REF (no bootstrap cert found — unbaked)"
-    mix igniter.install "soot_device@github:soot-iot/soot_device@$SOOT_DEVICE_REF" --yes
-  fi
+  log "mix test (generated device project, host target)"
+  mix test
 }
 
 # --------------------------------------------------------------------
@@ -415,72 +478,12 @@ stage_build_firmware() {
   log "=== build-firmware ==="
   cd "$DEVICE_DIR"
 
+  export MIX_TARGET=qemu_aarch64
   log "MIX_TARGET=qemu_aarch64 mix deps.get"
-  MIX_TARGET=qemu_aarch64 mix deps.get
-
-  log "MIX_TARGET=qemu_aarch64 mix firmware (cold builds take 5-15 min)"
-  MIX_TARGET=qemu_aarch64 mix firmware
-}
-
-# --------------------------------------------------------------------
-# boot-and-test
-# --------------------------------------------------------------------
-stage_boot_and_test() {
-  log "=== boot-and-test ==="
-  cd "$DEVICE_DIR"
-
-  # `mix test` boots the device application on the host before any
-  # test runs. The generated `device.ex` and `config.exs` default
-  # several paths to Nerves-target paths that don't exist on the
-  # host (e.g. `/data/soot`, `/etc/soot/bootstrap.pem`). The
-  # generated stubs wire env-var overrides; populate them with
-  # host-friendly values pointing at the seed-stage outputs so
-  # `SootDevice.Runtime.start_link/2` succeeds. The actual firmware
-  # running under QEMU keeps the target paths via the rootfs_overlay.
-  #
-  # Note: `SOOT_BOOTSTRAP_CERT` / `SOOT_BOOTSTRAP_KEY` /
-  # `SOOT_PERSISTENCE_DIR` feed the `device.ex` DSL at compile
-  # time, so they must be set before `mix test` triggers the
-  # test-env compile. `<APP>_PERSISTENCE_DIR` feeds runtime
-  # `Application.fetch_env(:my_device, :persistence_dir)` via
-  # the generated `config/config.exs`. We set both because the
-  # generated `MyDevice.SootDeviceConfig.device_opts/1` overrides
-  # the DSL `storage_dir` with the runtime value but the DSL is
-  # still evaluated.
-  app="$(basename "$DEVICE_DIR")"
-  env_prefix="$(echo "$app" | tr '[:lower:]-' '[:upper:]_')"
-  host_storage="$TMP/${app}_host_storage"
-  mkdir -p "$host_storage"
-
-  bootstrap_pem="$BACKEND_DIR/priv/pki/demo-device-001.cert.pem"
-  bootstrap_key="$BACKEND_DIR/priv/pki/demo-device-001.key.pem"
-
-  if [[ ! -f "$bootstrap_pem" || ! -f "$bootstrap_key" ]]; then
-    fail "demo bootstrap cert/key not found at $bootstrap_pem — run \`seed\` first"
-  fi
-
-  log "host overrides:"
-  log "  SOOT_BOOTSTRAP_CERT=$bootstrap_pem"
-  log "  SOOT_BOOTSTRAP_KEY=$bootstrap_key"
-  log "  SOOT_PERSISTENCE_DIR=$host_storage"
-  log "  ${env_prefix}_PERSISTENCE_DIR=$host_storage"
-
-  # Run only the `:e2e`-tagged tests; `:qemu` stays excluded (matching
-  # the scaffold's `ExUnit.start(exclude: [:qemu])` default in
-  # `test_helper.exs`). The QEMU boot test path needs epmd, QEMU
-  # port-forwarded distribution, and a firmware that actually boots
-  # in qemu_aarch64 — none of which the default scaffold wires up
-  # today, so opting in here just produces a `do_wait_for_node`
-  # 60s-timeout × 4 every run. The QEMU work is tracked in
-  # soot_device's qemu-fixes branch; flip this back to
-  # `--include qemu` once that work lands.
-  log "mix test --include e2e"
-  env \
-    "SOOT_BOOTSTRAP_CERT=$bootstrap_pem" \
-    "SOOT_BOOTSTRAP_KEY=$bootstrap_key" \
-    "SOOT_PERSISTENCE_DIR=$host_storage" \
-    "${env_prefix}_PERSISTENCE_DIR=$host_storage" \
-    mix test --include e2e
+  mix deps.get
+  log "MIX_TARGET=qemu_aarch64 mix firmware (a cold build downloads the Nerves system)"
+  mix firmware
+  unset MIX_TARGET
 }
 
 # --------------------------------------------------------------------
@@ -490,10 +493,7 @@ stage_teardown() {
   log "=== teardown ==="
 
   stage_stop_backend
-
-  if [[ -f "$COMPOSE_BASE" ]]; then
-    docker compose "${COMPOSE_ARGS[@]}" down -v --remove-orphans 2>/dev/null || true
-  fi
+  docker compose "${COMPOSE_ARGS[@]}" down -v --remove-orphans 2>/dev/null || true
 
   if [[ -d "$TMP" && "${SOOT_E2E_KEEP_TMP:-0}" != "1" ]]; then
     log "removing $TMP"
@@ -501,46 +501,44 @@ stage_teardown() {
   fi
 }
 
-# --------------------------------------------------------------------
-# all
-# --------------------------------------------------------------------
 stage_all() {
   stage_setup
   stage_gen_backend
   stage_seed
+  stage_backend_tests
   stage_start_backend
+  stage_device_flow
+  stage_broker_acl
 
   if [[ "${SKIP_FIRMWARE:-0}" == "1" ]]; then
-    log "SKIP_FIRMWARE=1 — skipping device + firmware + boot stages"
+    log "SKIP_FIRMWARE=1: skipping gen-device and build-firmware"
   else
     stage_gen_device
     stage_build_firmware
-    stage_boot_and_test
   fi
 
   stage_stop_backend
 }
 
-# --------------------------------------------------------------------
-# dispatch
-# --------------------------------------------------------------------
 case "${1:-all}" in
   setup)          stage_setup ;;
   gen-backend)    stage_gen_backend ;;
   seed)           stage_seed ;;
+  backend-tests)  stage_backend_tests ;;
   start-backend)  stage_start_backend ;;
   stop-backend)   stage_stop_backend ;;
+  device-flow)    stage_device_flow ;;
+  broker-acl)     stage_broker_acl ;;
   gen-device)     stage_gen_device ;;
   build-firmware) stage_build_firmware ;;
-  boot-and-test)  stage_boot_and_test ;;
   teardown)       stage_teardown ;;
   all)            stage_all ;;
   *)
     cat <<USAGE >&2
 unknown stage: $1
 
-Stages: setup gen-backend seed start-backend stop-backend
-        gen-device build-firmware boot-and-test teardown all
+Stages: setup gen-backend seed backend-tests start-backend device-flow
+        broker-acl gen-device build-firmware stop-backend teardown all
 USAGE
     exit 2
     ;;
