@@ -7,6 +7,22 @@ project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+- The design documents moved from the repository root to `docs/`
+  (`docs/SPEC.md`, `docs/POLICY-SPEC.md`, `docs/GENERATOR-SPEC.md`, …),
+  with an index in `docs/README.md`. Each one now states what is
+  implemented and what is planned.
+- The specs describe device telemetry as built: numeric data is stored
+  on the device in Mobius, aggregated there, and uploaded as Arrow IPC
+  batches; each stream is declared batched or immediate in
+  `soot_device`. The backend reaches ClickHouse through the `:ch`
+  driver only. Workflow monitors (planned) keep their sliding windows
+  in plain process memory.
+
+### Removed
+- `QUALITY-REVIEW.md` and `PROBLEMS.md`: their findings are fixed or
+  recorded in the relevant spec's status notes.
+
 ### Added
 - `lib/<app>.ex` template emitted by `mix soot.new` (the moduledoc
   already promised this; now it actually ships).
@@ -49,4 +65,4 @@ project adheres to semantic versioning.
 - Initial Phase 6 release: `mix soot.new` project generator,
   `mix soot.broker.gen_config` Mosquitto+EMQX config wrapper,
   deployment runbook in `README.md`, scaling-cliff documentation
-  in `SCALING.md`.
+  in `docs/SCALING.md`.

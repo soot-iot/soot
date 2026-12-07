@@ -2,17 +2,26 @@
 
 IoT framework on Ash.
 
-* [`SPEC.md`](SPEC.md) — backend v0.1, shipped.
-* [`SPEC-2.md`](SPEC-2.md) — backend v0.2 roadmap (hardening, OTA,
-  scale-out seams).
-* [`UI-SPEC.md`](UI-SPEC.md) — generator + admin UI design (igniter
-  installers on top of `phx.new`).
-* [`DEVICE-SPEC.md`](DEVICE-SPEC.md) — device-side libraries
-  (`soot_device_protocol`, `soot_device`, `soot_device_test`).
-* [`POLICY-SPEC.md`](POLICY-SPEC.md) — authorization policy model
-  (Device/System/User actors, default policies, no-bypass lint).
-* [`SCALING.md`](SCALING.md) — single-node ceilings and the seams that
-  lift each one.
+Design documents live under [`docs/`](docs/README.md); each one states
+at the top what is implemented and what is planned.
+
+* [`docs/SPEC.md`](docs/SPEC.md) — backend v0.1 (implemented).
+* [`docs/SPEC-2.md`](docs/SPEC-2.md) — backend roadmap: hardening, OTA,
+  scale-out seams (mostly planned).
+* [`docs/UI-SPEC.md`](docs/UI-SPEC.md) — installer + admin UI design
+  (igniter installers on top of `phx.new`).
+* [`docs/GENERATOR-SPEC.md`](docs/GENERATOR-SPEC.md) — what each
+  installer generates.
+* [`docs/DEVICE-SPEC.md`](docs/DEVICE-SPEC.md) — device-side libraries
+  (`soot_device_protocol`, `soot_device`).
+* [`docs/POLICY-SPEC.md`](docs/POLICY-SPEC.md) — authorization policy
+  model (Device/System/User actors, default policies, no-bypass lint).
+* [`docs/INTEGRATION-SPEC.md`](docs/INTEGRATION-SPEC.md) — the
+  end-to-end integration test.
+* [`docs/WORKFLOW-SPEC.md`](docs/WORKFLOW-SPEC.md) — workflow engine
+  (planned; nothing built).
+* [`docs/SCALING.md`](docs/SCALING.md) — single-node ceilings and the
+  seams that lift each one.
 
 The framework is split across several repos. The `ash_*` prefix marks
 libraries that stand alone outside this framework; `soot_*` marks
@@ -32,10 +41,9 @@ is released independently.
 | `soot_contracts`       | 6   | **landed** — signed contract bundles, `/.well-known/soot/contract` plug, diff tool |
 | `soot_admin`           | 6   | **landed** — Cinder table configs + LiveView component shells |
 | `ash_jwt`              | 6   | **landed** — standalone / opt-in escape hatch (JWT bearer-token plug; not pulled in by `:soot`) |
-| `soot` (umbrella meta) | 6   | **landed** — `mix soot.install` (igniter), `mix soot.demo.seed`, `mix soot.broker.gen_config`, [`SCALING.md`](SCALING.md) |
-| `soot_device_protocol` | D1+ | not started — device-side imperative implementation of the protocol. See [`DEVICE-SPEC.md`](DEVICE-SPEC.md). |
-| `soot_device`          | D4  | not started — declarative DSL on top of `soot_device_protocol` |
-| `soot_device_test`     | D5  | not started — fixtures + simulators for device-side tests |
+| `soot` (umbrella meta) | 6   | **landed** — `mix soot.install` (igniter), `mix soot.demo.seed`, `mix soot.broker.gen_config`, [`docs/SCALING.md`](docs/SCALING.md) |
+| `soot_device_protocol` | D1–D3 | **landed** — device-side imperative implementation of the protocol: enrollment, contract refresh, MQTT, shadow, commands, telemetry from Mobius uploaded as Arrow. See [`docs/DEVICE-SPEC.md`](docs/DEVICE-SPEC.md). |
+| `soot_device`          | D4  | **landed** — declarative DSL on top of `soot_device_protocol` (batch / immediate streams, samplers, Mobius, health) |
 
 ## Quickstart
 
@@ -72,8 +80,8 @@ in `soot.install`'s `info.installs`, which adds it to the consumer's
 `mix.exs` before the compose chain reaches `ash_postgres.install` —
 without that, the task wouldn't be loadable (ash_postgres is an
 *optional* transitive of `:ash_authentication`). See
-[`UI-SPEC.md`](UI-SPEC.md) for the full design and [`UI-SPEC.md`
-§4](UI-SPEC.md) for the per-installer responsibility table.
+[`docs/UI-SPEC.md`](docs/UI-SPEC.md) for the full design and [`UI-SPEC.md`
+§4](docs/UI-SPEC.md) for the per-installer responsibility table.
 
 ### Why the extra `--install db_connection@2.9.0`?
 
@@ -443,7 +451,7 @@ behind a TLS-terminating load balancer can flip the plug to
 `header_mode: {:enabled, "x-client-cert"}` and trust the LB to inject
 the verified cert. Operators wanting a hard split between admin and
 device endpoints can re-run the installer with `--split-endpoints`
-(planned, see [`UI-SPEC.md` §5](UI-SPEC.md)).
+(planned, see [`UI-SPEC.md` §5](docs/UI-SPEC.md)).
 
 ### 8. Explicit backfills (only when needed)
 
