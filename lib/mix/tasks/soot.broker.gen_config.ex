@@ -1,28 +1,35 @@
 defmodule Mix.Tasks.Soot.Broker.GenConfig do
-  @shortdoc "Render Mosquitto + EMQX configs from MQTT-using resources"
+  @shortdoc "Render Mosquitto and EMQX ACLs from MQTT-using resources"
 
   @moduledoc """
-  Convenience wrapper that runs the per-broker generators in `ash_mqtt`
-  for both Mosquitto and EMQX in a single command.
+  Runs `ash_mqtt`'s broker config generators for Mosquitto and EMQX in
+  one command.
 
       mix soot.broker.gen_config \\
             --out priv/broker \\
-            --resource MyApp.Device \\
-            --resource MyApp.Device.Shadow \\
+            --resource MyApp.Devices.DeviceShadow \\
+            [--backend-user backend] \\
             [--mosquitto-only | --emqx-only] \\
             [--mosquitto-template priv/templates/mosquitto.conf.eex \\
              --ca-file priv/pki/trust_bundle.pem \\
              --cert-file priv/pki/server_chain.pem \\
              --key-file priv/pki/server_key.pem]
 
-  Outputs (to `--out`):
+  Written to `--out`:
 
-    * `mosquitto.acl` — ACL file
-    * `mosquitto.conf` — config file rendered from the bundled
-      template (set the `--ca-file` / `--cert-file` / `--key-file`
-      options to point at the trust material from `mix ash_pki.init`)
-    * `emqx.json` — `{acl, rules}` bundle ready to push to EMQX's REST
-      API
+    * `mosquitto.acl`: the ACL file (`AshMqtt.BrokerConfig.Mosquitto`).
+    * `mosquitto.conf`: a listener config rendered from the bundled
+      template: mutual TLS on 8883, certificate CN as username, the ACL
+      file above. `--ca-file` / `--cert-file` / `--key-file` point it at
+      the material from `mix ash_pki.init`.
+    * `emqx_acl.conf`: EMQX authorization rules
+      (`AshMqtt.BrokerConfig.EMQX`). Mount it as EMQX's `etc/acl.conf`
+      or load it into a running broker with `mix soot.broker.push_emqx`.
+
+  Both ACLs give a client only the topics the resources declare, bound
+  to its own username (tenant) and client id (device), and nothing
+  else. `--backend-user` (repeatable) names a username that may use
+  every topic; the backend's own MQTT connection needs one.
 
   Pass `--mosquitto-only` or `--emqx-only` to render just one set.
   """
@@ -32,6 +39,7 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
   @switches [
     out: :string,
     resource: [:string, :keep],
+    backend_user: [:string, :keep],
     mosquitto_only: :boolean,
     emqx_only: :boolean,
     mosquitto_template: :string,
@@ -60,11 +68,12 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
     end
 
     only = mode(opts)
+    render_opts = [backend_users: Keyword.get_values(opts, :backend_user)]
 
     File.mkdir_p!(out)
 
-    if only in [:both, :mosquitto], do: render_mosquitto(resources, out, opts)
-    if only in [:both, :emqx], do: render_emqx(resources, out)
+    if only in [:both, :mosquitto], do: render_mosquitto(resources, out, render_opts, opts)
+    if only in [:both, :emqx], do: render_emqx(resources, out, render_opts)
   end
 
   defp mode(opts) do
@@ -76,16 +85,16 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
     end
   end
 
-  defp render_mosquitto(resources, out, opts) do
+  defp render_mosquitto(resources, out, render_opts, opts) do
     acl_path = Path.join(out, "mosquitto.acl")
-    File.write!(acl_path, AshMqtt.BrokerConfig.Mosquitto.render(resources))
+    File.write!(acl_path, AshMqtt.BrokerConfig.Mosquitto.render(resources, render_opts))
     Mix.shell().info("    wrote #{acl_path}")
 
-    {:ok, conf_path} = render_mosquitto_conf(resources, out, acl_path, opts)
+    {:ok, conf_path} = render_mosquitto_conf(out, acl_path, opts)
     Mix.shell().info("    wrote #{conf_path}")
   end
 
-  defp render_mosquitto_conf(_resources, out, acl_path, opts) do
+  defp render_mosquitto_conf(out, acl_path, opts) do
     {template_path, source} = resolve_template(opts)
 
     if !File.exists?(template_path) do
@@ -129,10 +138,10 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
     "bundled mosquitto template missing at `#{path}` — this should not happen; please file a bug"
   end
 
-  defp render_emqx(resources, out) do
-    json_path = Path.join(out, "emqx.json")
-    File.write!(json_path, AshMqtt.BrokerConfig.EMQX.to_json(resources))
-    Mix.shell().info("    wrote #{json_path}")
+  defp render_emqx(resources, out, render_opts) do
+    acl_path = Path.join(out, "emqx_acl.conf")
+    File.write!(acl_path, AshMqtt.BrokerConfig.EMQX.render(resources, render_opts))
+    Mix.shell().info("    wrote #{acl_path}")
   end
 
   defp load_module(name) do

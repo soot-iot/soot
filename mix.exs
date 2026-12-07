@@ -40,13 +40,14 @@ defmodule Soot.MixProject do
   defp elixirc_paths(_), do: ["lib"]
 
   defp description do
-    "Meta package for the Soot IoT framework: project generator, broker config wrapper, deployment docs."
+    "Top-level package of the Soot IoT framework: composing installer, seed and broker tasks, integration test."
   end
 
   defp package do
     [
       licenses: ["MIT"],
-      files: ~w(lib priv .formatter.exs mix.exs README.md docs/SPEC.md docs/SCALING.md LICENSE* CHANGELOG*),
+      files:
+        ~w(lib priv docs .formatter.exs mix.exs README.md LICENSE* CHANGELOG*),
       links: %{
         "GitHub" => @source_url,
         "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"
@@ -79,10 +80,8 @@ defmodule Soot.MixProject do
       {:soot_contracts, github: "soot-iot/soot_contracts", branch: "main", override: true},
       {:soot_admin, github: "soot-iot/soot_admin", branch: "main", override: true},
       {:igniter, "~> 0.9", optional: true},
-      {:jason, "~> 1.4"},
-      # `mix soot.broker.push_emqx` POSTs the rendered EMQX bundle
-      # to a running broker's REST API.
-      {:req, "~> 0.7"},
+      # `mix soot.seed --demo` generates device keys and CSRs.
+      {:x509, "~> 0.9"},
 
       # Dev / test
       # `ash_postgres` is an optional transitive of `:ash_authentication`,
@@ -97,6 +96,8 @@ defmodule Soot.MixProject do
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: [:dev], runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
+      # Ash needs a SAT solver to verify the sibling libraries' policies.
+      {:simple_sat, "~> 0.1", only: [:dev, :test]},
       {:sobelow, "~> 0.19", only: [:dev, :test], runtime: false},
       {:usage_rules, "~> 1.3", only: [:dev], runtime: false}
     ]

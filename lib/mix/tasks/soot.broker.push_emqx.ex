@@ -1,176 +1,104 @@
 defmodule Mix.Tasks.Soot.Broker.PushEmqx do
-  @shortdoc "Pushes the rendered EMQX rules + ACLs to a running broker"
+  @shortdoc "Loads the rendered EMQX authorization rules into a running broker"
 
   @moduledoc """
-  Pushes an `emqx.json` bundle (as rendered by
-  `mix soot.broker.gen_config`) to a running EMQX cluster's REST API.
+  Loads the `emqx_acl.conf` rendered by `mix soot.broker.gen_config`
+  into a running EMQX 5.x / 6.x over its REST API.
 
       mix soot.broker.push_emqx \\
           --url http://localhost:18083 \\
           --api-key $EMQX_API_KEY \\
           --api-secret $EMQX_API_SECRET \\
-          [--in priv/broker/emqx.json] \\
+          [--in priv/broker/emqx_acl.conf] \\
           [--dry-run]
 
-  ## What gets pushed
+  The push itself is `AshMqtt.BrokerConfig.EMQX.Api.push/2`: the rules
+  replace the content of the broker's `file` authorization source in
+  one request (`PUT /api/v5/authorization/sources/file`, or a `POST`
+  that creates the source when the broker has none), and EMQX
+  distributes them to the cluster. This task only adds the defaults
+  that match `mix soot.broker.gen_config --out priv/broker`.
 
-  The bundle file is JSON of the shape:
-
-      {
-        "acl":   [...],
-        "rules": [...]
-      }
-
-  This task:
-
-    1. POSTs each entry in `acl` to `/api/v5/authorization/sources`
-       (the file-source format EMQX expects for authorization).
-    2. POSTs each entry in `rules` to `/api/v5/rules`.
-
-  Failures are non-recoverable — the task exits non-zero and prints
-  the broker's response. Use `--dry-run` to see what would be pushed
-  without contacting the broker.
+  The rules end in a deny-all, but EMQX consults its authorization
+  sources in order: remove or reorder any source that sits before
+  `file`, and set `authorization.no_match = deny` if you render without
+  the closing rule.
 
   ## Configuration
 
-  Args > env vars > defaults. The recognised env vars are
-  `EMQX_API_URL`, `EMQX_API_KEY`, `EMQX_API_SECRET`.
-  `EMQX_API_URL` defaults to `http://localhost:18083`. The bundle
-  path defaults to `priv/broker/emqx.json`.
+  Arguments win over the environment variables `EMQX_API_URL`,
+  `EMQX_API_KEY` and `EMQX_API_SECRET`. The URL defaults to
+  `http://localhost:18083`, `--in` to `priv/broker/emqx_acl.conf`.
+  `--dry-run` prints what would be sent without contacting the broker.
+  The task exits non-zero with the broker's answer when the push fails.
   """
 
   use Mix.Task
 
-  @switches [
-    url: :string,
-    api_key: :string,
-    api_secret: :string,
-    in: :string,
-    dry_run: :boolean
-  ]
+  alias AshMqtt.BrokerConfig.EMQX.Api
 
+  @switches [url: :string, api_key: :string, api_secret: :string, in: :string, dry_run: :boolean]
   @aliases [u: :url, k: :api_key, s: :api_secret, i: :in]
+
+  @default_in "priv/broker/emqx_acl.conf"
 
   @impl Mix.Task
   def run(argv) do
-    {opts, _, _} = OptionParser.parse(argv, strict: @switches, aliases: @aliases)
-    config = resolve_config(opts)
-    bundle = read_bundle!(config.in_path)
+    {opts, _} = OptionParser.parse!(argv, strict: @switches, aliases: @aliases)
 
-    Mix.shell().info("==> Pushing #{config.in_path} to #{config.url}")
+    path = opts[:in] || @default_in
+    url = opts[:url] || System.get_env("EMQX_API_URL") || "http://localhost:18083"
+    acl_conf = read_rules!(path)
 
-    if config.dry_run? do
-      log_dry_run(bundle)
-    else
-      push_bundle!(config, bundle)
-    end
+    if opts[:dry_run] do
+      request = Api.update_request(acl_conf)
 
-    Mix.shell().info("==> Done.")
-  end
-
-  defp resolve_config(opts) do
-    %{
-      url: opts[:url] || System.get_env("EMQX_API_URL") || "http://localhost:18083",
-      api_key:
-        opts[:api_key] || System.get_env("EMQX_API_KEY") ||
-          Mix.raise("missing --api-key (or EMQX_API_KEY env)"),
-      api_secret:
-        opts[:api_secret] || System.get_env("EMQX_API_SECRET") ||
-          Mix.raise("missing --api-secret (or EMQX_API_SECRET env)"),
-      in_path: opts[:in] || "priv/broker/emqx.json",
-      dry_run?: opts[:dry_run] == true
-    }
-  end
-
-  defp push_bundle!(config, bundle) do
-    Application.ensure_all_started(:req)
-
-    req =
-      Req.new(
-        base_url: config.url,
-        auth: {:basic, "#{config.api_key}:#{config.api_secret}"},
-        headers: [{"content-type", "application/json"}],
-        retry: false,
-        connect_options: [timeout: 10_000],
-        receive_timeout: 30_000
-      )
-
-    :ok = push_acl(req, bundle["acl"] || [])
-    :ok = push_rules(req, bundle["rules"] || [])
-  end
-
-  defp read_bundle!(path) do
-    if !File.exists?(path) do
-      Mix.raise("""
-      EMQX bundle not found at #{path}.
-
-      Run `mix soot.broker.gen_config --out priv/broker --resource …`
-      first, or pass `--in <path>` if the bundle lives elsewhere.
+      Mix.shell().info("""
+      DRY RUN, would send to #{url}:
+        #{String.upcase(to_string(request.method))} #{request.path}
+        (POST #{Api.create_request(acl_conf).path} if the broker has no file source)
+        rules: #{path} (#{byte_size(acl_conf)} bytes)
       """)
-    end
-
-    case path |> File.read!() |> Jason.decode() do
-      {:ok, %{} = bundle} ->
-        bundle
-
-      {:ok, other} ->
-        Mix.raise("expected JSON object at #{path}, got #{inspect(other)}")
-
-      {:error, error} ->
-        Mix.raise("could not parse #{path} as JSON: #{Exception.message(error)}")
+    else
+      push!(acl_conf, path, url, opts)
     end
   end
 
-  defp push_acl(_req, []), do: :ok
+  defp read_rules!(path) do
+    case File.read(path) do
+      {:ok, body} ->
+        body
 
-  defp push_acl(req, acls) do
-    Mix.shell().info("    push  #{length(acls)} ACL source(s)")
+      {:error, reason} ->
+        Mix.raise("""
+        Cannot read #{path} (#{:file.format_error(reason)}).
 
-    Enum.each(acls, fn acl ->
-      case Req.post(req, url: "/api/v5/authorization/sources", json: acl) do
-        {:ok, %Req.Response{status: status}} when status in 200..299 ->
-          :ok
-
-        {:ok, %Req.Response{status: status, body: body}} ->
-          Mix.raise("ACL push failed (status #{status}): #{inspect(body)}")
-
-        {:error, reason} ->
-          Mix.raise("ACL push transport error: #{inspect(reason)}")
-      end
-    end)
-
-    :ok
+        Render it with `mix soot.broker.gen_config --out priv/broker --resource …`,
+        or pass `--in <path>`.
+        """)
+    end
   end
 
-  defp push_rules(_req, []), do: :ok
+  defp push!(acl_conf, path, url, opts) do
+    push_opts = [
+      url: url,
+      api_key: credential!(opts, :api_key, "EMQX_API_KEY", "--api-key"),
+      api_secret: credential!(opts, :api_secret, "EMQX_API_SECRET", "--api-secret")
+    ]
 
-  defp push_rules(req, rules) do
-    Mix.shell().info("    push  #{length(rules)} rule(s)")
+    case Api.push(acl_conf, push_opts) do
+      {:ok, outcome} ->
+        Mix.shell().info("==> Pushed #{path} to #{url} (file authorization source #{outcome})")
 
-    Enum.each(rules, fn rule ->
-      case Req.post(req, url: "/api/v5/rules", json: rule) do
-        {:ok, %Req.Response{status: status}} when status in 200..299 ->
-          :ok
+      {:error, {:http_error, status, body}} ->
+        Mix.raise("EMQX rejected #{path} (status #{status}): #{body}")
 
-        {:ok, %Req.Response{status: status, body: body}} ->
-          Mix.raise("rule push failed (status #{status}): #{inspect(body)}")
-
-        {:error, reason} ->
-          Mix.raise("rule push transport error: #{inspect(reason)}")
-      end
-    end)
-
-    :ok
+      {:error, {:transport_error, reason}} ->
+        Mix.raise("Could not reach EMQX at #{url}: #{inspect(reason)}")
+    end
   end
 
-  defp log_dry_run(bundle) do
-    acl_count = length(bundle["acl"] || [])
-    rule_count = length(bundle["rules"] || [])
-
-    Mix.shell().info("""
-        DRY RUN — would push:
-          #{acl_count} ACL source(s)
-          #{rule_count} rule(s)
-    """)
+  defp credential!(opts, key, env, flag) do
+    opts[key] || System.get_env(env) || Mix.raise("missing #{flag} (or #{env} env)")
   end
 end

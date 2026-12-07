@@ -35,15 +35,17 @@ defmodule Soot.MixTasksTest do
 
       assert File.exists?(Path.join(out, "mosquitto.acl"))
       assert File.exists?(Path.join(out, "mosquitto.conf"))
-      assert File.exists?(Path.join(out, "emqx.json"))
 
-      assert File.read!(Path.join(out, "mosquitto.acl")) =~ "tenants/%u/devices/%c/up"
+      assert File.read!(Path.join(out, "mosquitto.acl")) =~
+               "pattern write tenants/%u/devices/+/up"
 
-      assert {:ok, %{"acl" => _, "rules" => _}} =
-               Jason.decode(File.read!(Path.join(out, "emqx.json")))
+      emqx = File.read!(Path.join(out, "emqx_acl.conf"))
+      assert emqx =~ ~s|{allow, all, publish, ["tenants/${username}/devices/+/up"]}.|
+      assert emqx =~ "{deny, all}."
+      refute emqx =~ ~s|{allow, {username,|
     end
 
-    test "--mosquitto-only skips emqx.json" do
+    test "--mosquitto-only skips emqx_acl.conf" do
       out = Path.join(@tmp, "broker_mosq")
 
       capture_io(fn ->
@@ -57,7 +59,7 @@ defmodule Soot.MixTasksTest do
       end)
 
       assert File.exists?(Path.join(out, "mosquitto.acl"))
-      refute File.exists?(Path.join(out, "emqx.json"))
+      refute File.exists?(Path.join(out, "emqx_acl.conf"))
     end
 
     test "--emqx-only skips mosquitto" do
@@ -75,7 +77,27 @@ defmodule Soot.MixTasksTest do
 
       refute File.exists?(Path.join(out, "mosquitto.acl"))
       refute File.exists?(Path.join(out, "mosquitto.conf"))
-      assert File.exists?(Path.join(out, "emqx.json"))
+      assert File.exists?(Path.join(out, "emqx_acl.conf"))
+    end
+
+    test "--backend-user grants a username every topic in both files" do
+      out = Path.join(@tmp, "broker_backend")
+
+      capture_io(fn ->
+        Mix.Tasks.Soot.Broker.GenConfig.run([
+          "--out",
+          out,
+          "--backend-user",
+          "backend",
+          "--resource",
+          "Soot.Test.Fixtures.Device"
+        ])
+      end)
+
+      assert File.read!(Path.join(out, "mosquitto.acl")) =~ "user backend\ntopic readwrite #"
+
+      assert File.read!(Path.join(out, "emqx_acl.conf")) =~
+               ~s|{allow, {username, "backend"}, all, ["#"]}.|
     end
 
     test "errors out without --resource" do

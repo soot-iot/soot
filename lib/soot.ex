@@ -1,37 +1,36 @@
 defmodule Soot do
   @moduledoc """
-  Soot — IoT framework on Ash.
+  Soot: an IoT framework on Ash.
 
-  This module is the umbrella entry point. The framework's
-  functionality lives in the constituent libraries — see
-  `libraries/0` for the canonical list (kept in sync with the
-  `@libraries` module attribute below). The `:soot` package itself
-  ships:
+  The framework's functionality lives in its libraries; `libraries/0`
+  lists them. This package is the top of the stack and ships:
 
-    * `Mix.Tasks.Soot.New` — `mix soot.new my_iot` to scaffold a new
-      project with all libraries wired in.
-    * `Mix.Tasks.Soot.Broker.GenConfig` — `mix soot.broker.gen_config`
-      to render both Mosquitto and EMQX configs from the operator's
-      MQTT-using resources.
-    * `SCALING.md` — the scaling-cliff document.
-    * Deployment runbook in `README.md`.
+    * `mix soot.install`: composes every library's igniter installer
+      into a Phoenix project and adds the configuration that belongs to
+      none of them.
+    * `mix soot.seed`: a default tenant and admin user, and with
+      `--demo` a batch of devices ready to enroll.
+    * `mix soot.broker.gen_config`: Mosquitto and EMQX ACLs from the
+      project's MQTT-using resources.
+    * `mix soot.broker.push_emqx`: loads the EMQX rules into a running
+      broker.
+    * `mix soot.gen.phoenix_test`: a `phoenix_test` suite for the
+      generated project.
 
-  Use `Soot.libraries/0` to enumerate the constituent libraries; useful
-  for diagnostics and documentation generation.
+  The repository also holds the end-to-end integration test
+  (`scripts/integration_e2e.sh`) and the design documents (`docs/`).
 
-  Each entry is keyed by the library's app name and carries:
+  Each `libraries/0` entry is keyed by the library's app name and
+  carries:
 
-    * `:module` — the library's top-level module, used by
-      `extensions_loaded?/0` to probe whether it's compiled into this
-      build.
-    * `:role` — short human-readable description.
-    * `:standalone?` — true for libraries that make sense outside the
-      Soot framework (`ash_*` packages).
-    * `:optional?` — true for libraries that are NOT pulled in as
-      compile-time dependencies of `:soot` (today, just `ash_jwt`,
-      which ships as a standalone opt-in escape hatch when an
-      operator wants JWT-bearer auth instead of mTLS). Optional
-      entries are skipped by `extensions_loaded?/0`.
+    * `:module`: the library's top-level module, which
+      `extensions_loaded?/0` probes.
+    * `:role`: a short description.
+    * `:standalone?`: true for libraries that make sense outside the
+      framework (the `ash_*` packages).
+    * `:optional?`: true for libraries `:soot` does not depend on
+      (`ash_jwt`, a JWT bearer-token plug for deployments that do not
+      use mTLS). `extensions_loaded?/0` skips them.
   """
 
   @libraries %{
