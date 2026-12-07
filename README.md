@@ -436,6 +436,11 @@ Things to know before production:
   the integration test restarts the backend to check it.
 * Revocation lists are not published on a schedule; see "Enrolling a
   device".
+* In `:prod` the app does not boot without `SOOT_BROKER_AUTH_SECRET`
+  (`config/runtime.exs`, written by `soot_core.install`), also when
+  the broker is Mosquitto and never asks; and `SOOT_CRL_BASE_URL` and
+  `SOOT_BROKER_HOST` must name what devices and brokers can reach, as
+  their defaults point at `localhost`.
 * `mix soot_telemetry.migrate` only adds (tables, columns, TTL); a
   removed or retyped column is reported and left to you.
 * [`docs/SCALING.md`](docs/SCALING.md) lists the single-node limits.
