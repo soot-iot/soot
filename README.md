@@ -32,8 +32,8 @@ test and the design documents.
 | Repository | What it is |
 |---|---|
 | [`ash_pki`](https://github.com/soot-iot/ash_pki) | CA hierarchy, certificate issuance and revocation, CRLs, the mTLS plug |
-| [`soot_core`](https://github.com/soot-iot/soot_core) | Tenants, serial schemes, production batches, devices and their state machine, enrollment tokens, `/enroll` |
-| [`ash_mqtt`](https://github.com/soot-iot/ash_mqtt) | MQTT topics, actions and shadows declared on Ash resources; Mosquitto and EMQX ACL generators; runtime client |
+| [`soot_core`](https://github.com/soot-iot/soot_core) | Tenants, serial schemes, production batches, devices and their state machine, device shadows, enrollment tokens, `/enroll`, `/broker/auth` |
+| [`ash_mqtt`](https://github.com/soot-iot/ash_mqtt) | MQTT topics, actions, commands and shadows declared on Ash resources; Mosquitto and EMQX ACL and authentication generators; runtime client and listeners |
 | [`soot_telemetry`](https://github.com/soot-iot/soot_telemetry) | Telemetry stream DSL, schema fingerprints, `/ingest`, ClickHouse DDL and writer |
 | [`soot_segments`](https://github.com/soot-iot/soot_segments) | Materialized rollups over telemetry |
 | [`soot_contracts`](https://github.com/soot-iot/soot_contracts) | Signed contract bundles served at `/.well-known/soot/contract` |
@@ -41,7 +41,7 @@ test and the design documents.
 | [`ash_jwt`](https://github.com/soot-iot/ash_jwt) | JWT bearer-token plug; standalone, not pulled in by `soot` |
 | [`soot_device_protocol`](https://github.com/soot-iot/soot_device_protocol) | Device runtime: enrollment, contract refresh, MQTT, shadow, commands, telemetry stored in Mobius and uploaded as Arrow |
 | [`soot_device`](https://github.com/soot-iot/soot_device) | Declarative device definition on top of `soot_device_protocol` |
-| `soot` (this repository) | `mix soot.install`, `mix soot.seed`, `mix soot.broker.gen_config`, `mix soot.broker.push_emqx`, `mix soot.gen.phoenix_test`, the integration test, [`docs/`](docs/README.md) |
+| `soot` (this repository) | `mix soot.install`, `mix soot.seed`, `mix soot.broker.gen_config`, `mix soot.broker.push_emqx`, `mix soot.gen.phoenix_test`, `Soot.MQTT` (the backend's MQTT side), the integration test, [`docs/`](docs/README.md) |
 
 Nothing here is released on Hex; every library is used from GitHub
 `main`.
@@ -53,8 +53,10 @@ takes it to the point where a device can enroll and upload telemetry.
 [`scripts/integration_e2e.sh`](scripts/integration_e2e.sh) runs exactly
 these commands in CI.
 
-You need Elixir 1.18 or later (CI uses 1.20.5 on OTP 29), and
-reachable from your machine: Postgres (the generated `config/dev.exs`
+You need Elixir 1.18 or later (CI uses 1.20.5 on OTP 29) and, for the
+MQTT client's NIF (`emqtt` builds `quicer` from source), `cmake` and a
+C toolchain (GCC 13 works, GCC 15 does not build it yet). Reachable
+from your machine: Postgres (the generated `config/dev.exs`
 expects `postgres:postgres@localhost:5432`), ClickHouse (HTTP on 8123)
 and, for MQTT, Mosquitto or EMQX. `docker compose -f
 scripts/docker-compose.base.yml -f scripts/docker-compose.emqx.yml up
@@ -101,29 +103,29 @@ The app now serves:
   `config/runtime.exs`. Links the app generates (the magic-link email)
   keep pointing at the plain HTTP endpoint.
 
-Three more steps before a device has something to talk to. The module
-names are the ones the installer generated; adjust them when you add
-streams or MQTT resources.
+Two more steps before a device has something to send telemetry to
+(MQTT has its own section, "MQTT broker", below). The module names are
+the ones the installer generated; adjust them when you add streams or
+MQTT resources.
 
 ```sh
 # 1. ClickHouse tables for the telemetry streams listed in config/config.exs
 mix soot_telemetry.migrate
 
-# 2. The contract bundle devices fetch: topics, stream schemas, trust chain
+# 2. The contract bundle devices fetch: broker address, topics, commands,
+#    shadow, stream schemas, trust chain
 mix soot.contracts.build --signing-ca intermediate \
-    --mqtt MyIot.Devices.DeviceShadow \
+    --mqtt MyIot.Devices.DeviceShadow --mqtt MyIot.Devices.DeviceCommands \
     --stream MyIot.Telemetry.Cpu --stream MyIot.Telemetry.Memory \
     --stream MyIot.Telemetry.Disk --stream MyIot.Telemetry.OutdoorTemperature
-
-# 3. Broker ACLs (see "MQTT broker" below)
-mix soot.broker.gen_config --out priv/broker \
-    --resource MyIot.Devices.DeviceShadow --backend-user backend
 ```
 
 The app reads its ClickHouse connection from `SOOT_CH_URL` (default
 `http://localhost:8123`), `SOOT_CH_DATABASE` (`default`),
 `SOOT_CH_USER` (`default`) and `SOOT_CH_PASSWORD`; `mix
-soot_telemetry.migrate` uses the same settings.
+soot_telemetry.migrate` uses the same settings. The bundle names the
+broker devices connect to from `SOOT_BROKER_HOST` (`localhost`) and
+`SOOT_BROKER_PORT` (`8883`).
 
 ### Enrolling a device
 
@@ -135,14 +137,26 @@ soot_telemetry.migrate` uses the same settings.
 
 A device presents the bootstrap certificate to
 `https://<host>:4443/enroll` together with the token and a CSR, and
-gets its operational certificate back; the token works once. With the
-operational certificate it fetches the contract bundle and posts
-telemetry as Arrow IPC to `/ingest/<stream>`. On the device that is
+gets back its operational certificate and who it is (`device_id`,
+`tenant_id`); the token works once. With the operational certificate
+it fetches the contract bundle, posts telemetry as Arrow IPC to
+`/ingest/<stream>`, and connects to the broker the bundle names. On the
+device that is
 [`soot_device_protocol`](https://github.com/soot-iot/soot_device_protocol);
 [`scripts/e2e_device.exs`](scripts/e2e_device.exs) is a complete,
 runnable example of it against this backend, and the device needs
 `priv/pki/root_ca.pem` and `priv/pki/intermediate_ca.pem` as its trust
 certificates.
+
+The certificates name a CRL distribution point,
+`<SOOT_CRL_BASE_URL>/<ca id>.crl` (default
+`http://localhost:4000/crl`), which the app serves. `mix soot.seed`
+publishes the first list; after revoking a certificate, and at least
+once a week, publish again:
+
+```elixir
+AshPki.revocation_list().publish(ca.id, actor: AshPki.Actors.system(:crl_publisher))
+```
 
 ### What the installer does
 
@@ -156,14 +170,34 @@ resources and mounts its own routes; see their READMEs. On top of that
 `soot.install` itself:
 
 * with `--example` (the default; `--no-example` turns it off) asks the
-  Soot installers for their example resources and generates
-  `<App>.Devices.DeviceShadow`, an MQTT shadow resource;
+  Soot installers for their example resources and generates the domain
+  `<App>.Devices` with `<App>.Devices.DeviceShadow` (an MQTT shadow:
+  `identify`, `firmware_version`, `uptime_s`) and
+  `<App>.Devices.DeviceCommands` (a `ping` command), which is what the
+  device generated by `mix soot_device.install` expects;
+* generates `<App>.Mqtt`, the backend's own MQTT connection (see "The
+  backend on MQTT" below), and registers it under
+  `config :soot_core, :shadow_desired_subscribers`;
 * generates `<App>.DeviceListener`, the HTTPS listener for devices
   described above;
-* writes the broker, ClickHouse and device-listener settings into
-  `config/runtime.exs`, all read from the environment;
+* mounts `/crl` (`AshPki.Plug.CRL`) and sets
+  `config :ash_pki, :crl_base_url`, so issued certificates name a CRL
+  distribution point that exists;
+* writes into `config/runtime.exs`, all read from the environment: the
+  broker address for the contract bundle (`config :soot_contracts,
+  :broker`), the backend's MQTT connection, the `/broker/auth` secret,
+  ClickHouse and the device listener;
+* folds the migrations the composed installers would each generate
+  into one, `install_soot`;
 * gives the generated `User` a `:role`, a `:tenant_id` and a
   `:register_admin` action, and disables public registration.
+
+What the composed installers generate, for orientation: the domains
+`<App>.Pki`, `<App>.Fleet`, `<App>.Telemetry`, `<App>.Contracts` and
+`<App>.SootSegmentsResources` with their Postgres resources, the
+`:device_mtls` router pipeline (`AshPki.Plug.MTLS`, then
+`SootCore.Plug.MTLS.Resolver`) in front of `/enroll`, `/ingest` and
+`/.well-known/soot/contract`, and `POST /broker/auth`.
 
 `mix soot.gen.phoenix_test` adds a small `phoenix_test` suite (home
 page, sign-in page, admin pages) to the generated project; run it with
@@ -171,54 +205,140 @@ page, sign-in page, admin pages) to the generated project; run it with
 
 ## MQTT broker
 
-Topics, actions and shadows are declared on Ash resources
-(`ash_mqtt`). `mix soot.broker.gen_config` renders the broker
-authorization for them:
+Topics, actions, commands and shadows are declared on Ash resources
+(`ash_mqtt`). A device connects to the broker with the operational
+certificate enrollment issued it, MQTT username = its tenant id,
+client id = its device id; the certificate's subject says the same
+(`/O=<tenant id>/CN=<device id>`). Three things have to be in place on
+the broker, and each comes out of a task.
+
+**1. Authorization: the generated ACL.**
 
 ```sh
-mix soot.broker.gen_config --out priv/broker \
-    --resource MyIot.Devices.DeviceShadow --backend-user backend
-# priv/broker/mosquitto.acl    Mosquitto acl_file
-# priv/broker/mosquitto.conf   listener config around it (mutual TLS on 8883)
+mix soot.broker.gen_config --out priv/broker --backend-user backend \
+    --resource MyIot.Devices.DeviceShadow --resource MyIot.Devices.DeviceCommands
 # priv/broker/emqx_acl.conf    EMQX authorization rules
-
-mix soot.broker.push_emqx --url http://localhost:18083 \
-    --api-key "$EMQX_API_KEY" --api-secret "$EMQX_API_SECRET"
+# priv/broker/mosquitto.acl    Mosquitto acl_file
+# priv/broker/mosquitto.conf   the Mosquitto configuration that goes with it
 ```
 
-`push_emqx` loads `emqx_acl.conf` into a running EMQX 5.x / 6.x: it
-replaces the content of the broker's `file` authorization source over
-the REST API (`AshMqtt.BrokerConfig.EMQX.Api`). For Mosquitto, point
-`acl_file` at `mosquitto.acl` and reload.
+The rules allow a device the declared topics for its own tenant and
+device id and nothing else (the example shadow and command are
+`:device_owned`: a device reads `.../shadow/desired`, writes
+`.../shadow/reported` and answers `.../cmd/ping` for itself only);
+`--backend-user` names a user that may use every topic, which the
+backend's own connection needs. By default they take the device id
+from the certificate's common name (`--identity certificate`).
 
-The rules allow a client the declared topics with **its username as
-the tenant id and its client id as the device id**, and nothing else;
-`--backend-user` names a username that may use every topic, which the
-backend's own connection needs. The example shadow is `:device_owned`:
-a device reads `.../shadow/desired` and writes `.../shadow/reported`
-for itself only.
+**2. Authentication: binding username and client id to the
+certificate.** The rules are only as good as this step.
 
-The rules are only as good as the broker's authentication: it has to
-make sure a client cannot pick another tenant's username or another
-device's client id. Enrollment issues the operational certificate with
-subject `/O=<tenant id>/CN=<device id>`, and
-[`soot_core`'s "MQTT identity"](https://github.com/soot-iot/soot_core#mqtt-identity)
-describes how a broker ties the two together:
+* **EMQX.** The TLS listener requires a client certificate from your
+  CA, and an HTTP authenticator asks the backend whether the
+  certificate belongs to the username and client id the client claims
+  (`POST /broker/auth`, `SootCore.Plug.BrokerAuth`, mounted by the
+  installer; it answers `allow` only for an operational device of an
+  active tenant presenting its current certificate):
 
-* **EMQX**: its HTTP authenticator asks the backend at
-  `/broker/auth` (`SootCore.Plug.BrokerAuth`, mounted by the installer)
-  whether the certificate belongs to the username and client id the
-  client claims. Set `SOOT_BROKER_AUTH_SECRET` and configure the
-  authenticator as that section describes.
-* **Mosquitto** has no step that sees the certificate together with
-  the username and client id. The bundled `mosquitto.conf` requires a
-  certificate from your PKI, which keeps strangers out, but any
-  enrolled device can claim any tenant and device id: treat a
-  Mosquitto deployment as one trust zone.
+  ```sh
+  export SOOT_BROKER_AUTH_SECRET=...   # at least 32 bytes; the backend reads it too
+  mix ash_mqtt.gen.emqx_auth --auth-url http://backend.internal:4000/broker/auth \
+      --secret "$SOOT_BROKER_AUTH_SECRET" \
+      --cacertfile /opt/emqx/etc/soot/ca.pem \
+      --certfile /opt/emqx/etc/soot/server.pem --keyfile /opt/emqx/etc/soot/server.key
+  # priv/broker/emqx_auth.hocon: include it from emqx.conf, or on a running broker:
+  emqx ctl conf load /opt/emqx/etc/soot/emqx_auth.hocon
+  mix ash_mqtt.push.emqx_auth --auth-url http://backend.internal:4000/broker/auth \
+      --secret "$SOOT_BROKER_AUTH_SECRET" \
+      --url http://localhost:18083 --api-key "$EMQX_API_KEY" --api-secret "$EMQX_API_SECRET"
+  mix soot.broker.push_emqx --url http://localhost:18083 \
+      --api-key "$EMQX_API_KEY" --api-secret "$EMQX_API_SECRET"
+  ```
 
-The integration test checks the ACLs themselves, with test users
-authenticated by password; it does not run a broker with client
-certificates.
+  `push.emqx_auth` moves the authenticator to the front of the chain;
+  `push_emqx` loads `emqx_acl.conf` into the broker's `file`
+  authorization source. `ca.pem` is `priv/pki/trust_bundle.pem`. With
+  this an enrolled device connects only as itself; a second device's
+  certificate under the first one's client id, a certificate with
+  another tenant as username, and a bootstrap certificate are all
+  refused. Keep in mind: EMQX treats an unreachable or failing
+  endpoint as "ask the next authenticator", so nothing after it may
+  admit devices (the built-in database holds only the backend's user),
+  anonymous access stays off, and the broker must reach `/broker/auth`
+  over a path devices cannot use or over TLS. The check happens when a
+  client connects; an open session outlives a quarantined device until
+  it reconnects or is kicked.
+
+* **Mosquitto** cannot ask anyone and has no setting that ties the
+  client id to a certificate. The generated `mosquitto.conf` requires a
+  client certificate from your CA on port 8883 and takes the username
+  from its common name (`use_identity_as_username`), and the ACL is
+  written against that. What this enforces: a client reaches only the
+  topics that carry the device id of its certificate, whatever client
+  id and username it sends. What it does not: the client id is free
+  (a device can connect under another's client id and take over its
+  session, though not its topics); the tenant segment of a topic is not
+  bound (a device can publish its own shadow report under another
+  tenant's prefix; the backend drops such a report because the device
+  is not in that tenant); every certificate of the CA connects,
+  bootstrap certificates included, and reaches nothing; and a
+  quarantined or retired device is only kept out by a CRL you give the
+  broker (`crlfile`). `:tenant_isolated` declarations cannot be
+  rendered for it at all. Use it for a single tenant, or accept those
+  limits.
+
+**3. The broker's own certificate.** Devices verify the broker against
+the host name the contract bundle gives them (`SOOT_BROKER_HOST`), so
+issue its server certificate for that name:
+
+```sh
+mix ash_pki.gen.cert --issuer intermediate --template server --name broker \
+    --subject "/CN=mqtt.example.com" --san dns:mqtt.example.com --out priv/broker/certs
+```
+
+and give the broker that certificate followed by
+`priv/pki/intermediate_ca.pem` as its chain.
+
+### The backend on MQTT
+
+`<App>.Mqtt` (generated; `Soot.MQTT` underneath) is the backend's own
+connection to the broker. It starts when `SOOT_MQTT_URL` is set
+(`mqtt://host:1883` or `mqtts://host:8883`) and the endpoint serves,
+connects as `SOOT_MQTT_USERNAME` (default `backend`) with
+`SOOT_MQTT_PASSWORD`, and keeps trying in the background when the
+broker is away; the application starts either way.
+
+* **Shadows.** What a device publishes on `.../shadow/reported` is
+  stored in its `SootCore.DeviceShadow` row; the device is sent the
+  delta to its desired state and is answered when it asks for it.
+  Change the desired state with
+
+  ```elixir
+  SootCore.Shadows.put_desired(device.id, %{"identify" => true}, actor: admin)
+  ```
+
+  and it is published to the device at once (`<App>.Mqtt` is
+  registered under `config :soot_core, :shadow_desired_subscribers`).
+  A device that was offline asks for the desired state when it
+  connects.
+* **Commands** are things the device does, declared with `command`
+  (an `action` is the reverse: a request the device sends and the
+  backend serves):
+
+  ```elixir
+  MyIot.Mqtt.send_command(MyIot.Devices.DeviceCommands, :ping, device)
+  #=> {:ok, "pong"} | {:error, :timeout} | {:error, :disconnected}
+  ```
+
+* **Actions** declared on the listed resources are served.
+
+The resources are listed under `config :my_iot, MyIot.Mqtt, resources:`
+in `config/config.exs`. On more than one node set
+`SOOT_MQTT_SHARE_GROUP` to the same value everywhere, so each action
+request is served once; on Mosquitto, which does not check who joins a
+share group, it must be a long random secret. The backend's listener
+on the broker (the plain one in the examples above) should not be
+reachable by devices.
 
 ## Integration test
 
@@ -236,16 +356,20 @@ SKIP_FIRMWARE=1 ./scripts/integration_e2e.sh all
 |---|---|
 | `setup` | Postgres, ClickHouse and the broker start (`docker compose`) |
 | `gen-backend` | the Quickstart's `mix igniter.new ... --install soot` works from nothing and the result compiles without warnings |
-| `seed` | `ash.setup`, `ash_pki.init`, `soot.seed --demo`, `soot_telemetry.migrate`, `soot.contracts.build` and `soot.broker.gen_config` all run against real services |
+| `seed` | `ash.setup` (two migrations, `install_soot` and its extensions), `ash_pki.init`, `soot.seed --demo`, `soot_telemetry.migrate`, a broker certificate from `ash_pki.gen.cert`, `soot.contracts.build` (the bundle carries `broker.json` and the `ping` command), `soot.broker.gen_config` and `ash_mqtt.gen.emqx_auth` all run against real services |
 | `backend-tests` | `mix soot.gen.phoenix_test` and the generated project's test suite |
-| `start-backend` | the app boots; the device listener refuses a client without a certificate; the seeded admin signs in by magic link (taken from `/dev/mailbox`) and `/admin` renders |
-| `device-flow` | `soot_device_protocol` enrolls with a seeded bootstrap certificate and token, verifies the contract bundle, uploads an immediate stream and a Mobius-backed batch stream with its Arrow encoder, and the rows are read back from ClickHouse; the token cannot be reused |
-| `broker-acl` | the generated ACL, loaded into the real broker (EMQX: `mix soot.broker.push_emqx`), lets a device use its own shadow topics and blocks another device's, another tenant's, undeclared topics and anonymous clients |
+| `start-backend` | the app boots; the device listener refuses a client without a certificate; `/broker/auth` needs its secret; `/crl` serves a CRL signed by the intermediate CA; the seeded admin signs in by magic link (taken from `/dev/mailbox`) and `/admin` renders |
+| `broker-setup` | the broker takes the generated configuration. EMQX: `emqx ctl conf load` of `emqx_auth.hocon` (mutual TLS listener trusting the fleet's CA), `ash_mqtt.push.emqx_auth` pointing at the running backend's `/broker/auth`, `soot.broker.push_emqx`, the backend's user in the built-in database. Mosquitto: the generated `mosquitto.conf` and ACL. Then the backend, started before the broker would let it in, connects by itself |
+| `device-flow` | `soot_device_protocol`, started as one supervisor: enrolls with a seeded bootstrap certificate and token; verifies the contract bundle; its certificate's CRL distribution point serves a CRL; uploads an immediate stream and a Mobius-backed batch stream with its Arrow encoder and the rows are read back from ClickHouse; connects to the broker the bundle names with its operational certificate; its shadow report lands in `device_shadows` in Postgres; a desired state set with `SootCore.Shadows.put_desired` as the seeded admin reaches it, and the delta while it has not applied it; it answers a `ping` sent with `MyIot.Mqtt.send_command`; the token cannot be reused. A second enrolled device's certificate: on EMQX refused under the first device's client id, under another tenant's username, and (a bootstrap certificate) altogether, and as itself confined to its own topics; on Mosquitto admitted under any client id but blocked from every topic that does not carry its own device id. Then the backend is restarted: a device that lost its sequence counters has its next row stored once, above the earlier high-water mark; shadow state is still there and commands work again |
 | `gen-device` | the device Quickstart below, and the generated device project's host tests |
 | `build-firmware` | `mix firmware` for `qemu_aarch64` |
 
-Not covered: the firmware is built but not booted, and devices do not
-connect to the broker with their certificates (see "MQTT broker").
+Not covered: the firmware is built but not booted; the device in
+`device-flow` is the protocol library driven by a script, not the
+`soot_device` DSL module the device project generates (that one is
+tested against an in-process backend in its own suite); an action
+served by the backend over MQTT, CBOR payloads, certificate renewal,
+a revoked certificate at the broker, and more than one backend node.
 
 Each stage can be run on its own, in order. Generated projects are
 left in `/tmp/soot_e2e/{my_iot,my_device}`.
@@ -259,7 +383,7 @@ left in `/tmp/soot_e2e/{my_iot,my_device}`.
 | `SOOT_DEVICE_E2E_REF`, `SOOT_DEVICE_PROTOCOL_E2E_REF` | `main` | git refs of the device libraries |
 | `SKIP_FIRMWARE` | | `1` skips `gen-device` and `build-firmware` |
 | `SOOT_E2E_KEEP_TMP` | | `1` keeps the working directory on `teardown` |
-| `SOOT_E2E_POSTGRES_PORT`, `_CH_HTTP_PORT`, `_CH_TCP_PORT`, `_MQTT_PORT`, `_EMQX_DASH_PORT`, `_BACKEND_PORT`, `_DEVICE_PORT` | 5432, 8123, 9000, 1883, 18083, 4000, 4443 | host ports; `setup` refuses to start on a port that is in use |
+| `SOOT_E2E_POSTGRES_PORT`, `_CH_HTTP_PORT`, `_CH_TCP_PORT`, `_MQTT_PORT`, `_MQTTS_PORT`, `_EMQX_DASH_PORT`, `_BACKEND_PORT`, `_DEVICE_PORT` | 5432, 8123, 9000, 1883, 8883, 18083, 4000, 4443 | host ports; `setup` refuses to start on a port that is in use |
 
 ## Device-side Quickstart (Nerves)
 
@@ -278,8 +402,12 @@ mix deps.get
 mix firmware                       # a cold build downloads the Nerves system
 ```
 
-`soot_device.install` generates the device module (identity, shadow,
-commands, telemetry) and wires it into the supervision tree; see the
+`soot_device.install` generates the device module (identity, a shadow
+with `identify`, a `ping` command, the example telemetry streams: the
+counterparts of what `mix soot.install --example` declares in the
+backend) and wires it into the supervision tree. MQTT is off until the
+device's `:mqtt` config is set and `{:emqtt, "~> 1.16"}` is in its
+deps. See the
 [`soot_device` README](https://github.com/soot-iot/soot_device) for the
 DSL and for how to point it at a backend.
 
@@ -288,10 +416,11 @@ DSL and for how to point it at a backend.
 | Change | Run again |
 |---|---|
 | New or revoked device certificate, new tenant, new device | nothing; these are rows |
-| Topic, action or shadow declaration | `mix soot.broker.gen_config` (and load it into the broker), `mix soot.contracts.build` |
+| Topic, action, command or shadow declaration | list a new resource under `config :my_iot, MyIot.Mqtt, resources:`, `mix soot.broker.gen_config` (and load it into the broker), `mix soot.contracts.build`, restart |
 | Telemetry stream added or its fields changed | list it under `config :soot_telemetry, streams:`, `mix soot_telemetry.migrate`, `mix soot.contracts.build`, restart |
 | Segment definition | `mix soot_segments.gen_migrations` and apply; `mix soot_segments.gen_backfill` if history is needed |
-| CA rotated | `mix soot.contracts.build` |
+| CA rotated | `mix soot.contracts.build` (sign with the old CA a bundle that lists both, then switch), the broker's `cacertfile` |
+| Certificate revoked | `AshPki.revocation_list().publish/2` (the HTTP endpoints refuse it at once without that) |
 | A new Postgres-backed resource | list it in one of your domains, `mix ash.codegen <name>`, `mix ash.migrate` |
 
 Devices learn about a new bundle on their next contract poll; an
@@ -300,10 +429,13 @@ the device fetch the bundle at once.
 
 Things to know before production:
 
-* Stream, schema and ingest-session rows of `soot_telemetry` are kept
-  in memory (streams and schemas are rebuilt from the stream modules
-  at boot). The per-device sequence high-water mark therefore starts
-  over when the app restarts.
+* Stream, schema and ingest-session rows of `soot_telemetry` are
+  Postgres tables of the generated app (`telemetry_streams`,
+  `telemetry_schemas`, `telemetry_ingest_sessions`). The per-device
+  sequence high-water mark survives a restart and holds across nodes;
+  the integration test restarts the backend to check it.
+* Revocation lists are not published on a schedule; see "Enrolling a
+  device".
 * `mix soot_telemetry.migrate` only adds (tables, columns, TTL); a
   removed or retyped column is reported and left to you.
 * [`docs/SCALING.md`](docs/SCALING.md) lists the single-node limits.

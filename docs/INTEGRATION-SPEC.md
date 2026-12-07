@@ -1,6 +1,6 @@
 # Soot — Integration Test Specification
 
-**Status:** Partly implemented. The workflow is
+**Status:** Implemented, except a booted device. The workflow is
 `.github/workflows/integration.yml` driving
 `scripts/integration_e2e.sh` in the `soot` repository, with an EMQX
 and a Mosquitto job; the README's "Integration test" section lists
@@ -8,21 +8,27 @@ what each stage proves, and the script is authoritative.
 
 Implemented: the Quickstart from an empty directory against real
 Postgres, ClickHouse and broker; the generated backend's own tests;
-the device runtime (`soot_device_protocol`, run on the CI host by
+the broker set up for client certificates by the generated backend's
+tasks (EMQX: mutual TLS listener, the HTTP authenticator asking the
+running backend's `/broker/auth`, the generated ACL; Mosquitto: the
+generated `mosquitto.conf` and ACL); the device runtime
+(`soot_device_protocol`, run on the CI host by
 `scripts/e2e_device.exs`) enrolling over mutual TLS, verifying the
 contract bundle, uploading an immediate and a Mobius-backed batch
-stream as Arrow, and the rows read back from ClickHouse; the generated
-broker ACL loaded into the real broker (`mix soot.broker.push_emqx`
-for EMQX) and checked for what it allows and denies; the device
-Quickstart and a `qemu_aarch64` firmware build.
+stream as Arrow with the rows read back from ClickHouse, connecting to
+the broker with its operational certificate, and the shadow and
+command assertions of §5 over MQTT; what a second device's
+certificate can and cannot do on each broker; a backend restart; the
+device Quickstart and a `qemu_aarch64` firmware build.
 
-Planned (this document describes them as the target): a QEMU-booted
+Planned (this document describes it as the target): a QEMU-booted
 device as the driver of the assertions (§4.8; the firmware is built
-but not booted), devices connecting to the broker with their
-certificates (the brokers in the test authenticate test users by
-password), and the shadow, command and contract-refresh assertions of
-§5 over MQTT. The commands in §4 are the original sketch; the script
-has the ones that run.
+but not booted) and a contract change picked up by a running device.
+The commands in §4 and the phase notes in §9 are the original sketch
+(the `SOOT_BROKER_*` connection settings named there became
+`SOOT_MQTT_*` for the backend's connection and `SOOT_BROKER_HOST` /
+`SOOT_BROKER_PORT` for the address devices are told); the script has
+the ones that run.
 **Audience:** Implementers landing the end-to-end CI job for the Soot
 framework. Read alongside `UI-SPEC.md` (installer contract) and
 `GENERATOR-SPEC.md` (per-installer file manifest); this document

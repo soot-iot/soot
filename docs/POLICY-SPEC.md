@@ -3,9 +3,10 @@
 **Status:** Implemented for the backend libraries (rollout phases
 P1–P5 in §9): `ash_pki`, `soot_core`, `soot_telemetry`,
 `soot_segments` and `soot_contracts` each ship an `Actors` module,
-default policies and an in-repo no-`authorize?: false` credo check.
-Planned: the shared `soot_credo` package (P6) and role-based policies
-for admin views in `soot_admin` (P7).
+default policies and run the no-`authorize?: false` credo check, which
+is shared from `ash_pki` (`AshPki.Credo.NoAuthorizeFalse`) rather than
+from the separate `soot_credo` package P6 describes. Planned:
+role-based policies for admin views in `soot_admin` (P7).
 **Audience:** Implementers landing per-library Actor modules, default
 policies, test helpers, and CI guards across the soot ecosystem. Read
 alongside `SPEC.md` (overall framework), `GENERATOR-SPEC.md` (what

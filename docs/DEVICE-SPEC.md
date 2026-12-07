@@ -69,20 +69,27 @@ Non-Elixir runtimes are sketched at the protocol level only.
 Repeated from `SPEC.md` §6 for the device-side audience:
 
 1. **Identity.** Operate with an mTLS cert from the framework's PKI.
-   Honor enrollment flow on first boot.
-2. **Shadow.** Subscribe to desired topic, publish to reported topic,
-   reconcile on delta. Persistence of last-known shadow recommended
-   but not required.
+   Honor enrollment flow on first boot. Enrollment returns the
+   operational certificate and who the device is: `device_id` and
+   `tenant_id` (UUIDs). On MQTT the device is client id = device id,
+   username = tenant id; the broker checks both against the
+   certificate (`SPEC.md` §5.2).
+2. **Shadow.** Subscribe to the desired and delta topics, publish the
+   reported topic, ask for the desired state (`get`) on every
+   connect. Persistence of last-known shadow recommended but not
+   required.
 3. **Commands.** Subscribe to command topics, dispatch to handlers,
-   publish responses with correlation IDs and content type.
+   and for a command declared with a reply publish the answer on the
+   request's MQTT 5 response topic with its correlation data.
 4. **Telemetry.** Produce Arrow IPC stream batches conforming to the
    active schema, include monotonic sequence numbers per stream, and
    deliver them to the ingest endpoint. Keep data on the device during
-   connectivity loss.
-5. **Contract refresh.** Poll or subscribe for contract bundle
-   changes, reconfigure on bundle version change. Handle
-   schema-mismatch rejections from the ingest endpoint by fetching
-   the new bundle.
+   connectivity loss. Retry a batch unchanged; never reuse a sequence
+   number for different rows.
+5. **Contract refresh.** Poll for contract bundle changes, reconfigure
+   on a new bundle: broker address, topics, payload formats, schemas
+   and trust chain all come from it. Handle schema-mismatch rejections
+   from the ingest endpoint by fetching the new bundle.
 
 A non-Elixir device implementation that honors these five behaviors
 at the wire level is a first-class participant. The libraries below
@@ -126,66 +133,123 @@ Wrapper around an MQTT 5 client behind a transport behaviour. The
 real transport is `:emqtt` (the same client `ash_mqtt`'s runtime uses
 on the backend), an *optional* dependency because it builds the
 `quicer` NIF; `MQTT.Transport.Test` is an in-memory transport for
-host tests. Connects with mTLS using the operational cert + key from
-the device's identity store.
+host tests.
+
+The client connects as the enrolled device and none of that is an
+option: MQTT 5, the operational certificate and key from storage
+(handed to `:ssl` in memory), client id = device id, username = tenant
+id. The broker's host, port and whether to use TLS come from
+`broker.json` of the contract bundle; `:host`, `:port` and `:tls` in
+`:transport_opts` override it key by key. The broker's certificate
+chain and host name are verified (`SootDeviceProtocol.TLS`).
+
+It starts even when the device is not enrolled or no bundle has named
+a broker, and connects once both are there. A failed or lost
+connection is retried with capped, jittered backoff and every
+subscription is made again; it reconnects when the stored certificate
+is replaced or a new bundle names another broker. Nothing is queued
+while offline.
 
 API:
 
-* `connect/2`, `disconnect/1`
-* `publish/4` — topic, payload, qos, properties
-* `subscribe/3` — filter, qos, handler MFA / function
+* `start_link/1`, `connected?/1`, `reconnect/1`, `watch/2`
+* `publish/4` — server, topic, payload, options (qos, retain, MQTT 5
+  properties); `{:error, :not_connected}` while offline,
+  `{:error, {:publish_refused, code}}` when the broker's ACL denies it
+* `subscribe/4` — server, filter, qos, handler function;
+  `unsubscribe/2`
 
 Handles MQTT 5 properties on inbound messages (response_topic,
-correlation_data, content_type) and surfaces them to the caller.
+correlation_data, content_type, user properties) and surfaces them to
+the caller.
+
+#### Topics come from the bundle
+
+There are no default topics. Shadow, commands, actions and plain
+topics take theirs from `shadow.json`, `commands.json`, `actions.json`
+and `topics.json`, fill the `:tenant_id` / `:device_id` placeholders
+with the enrolled identity, and use the declared QoS, retain flags and
+payload formats (`json`, `cbor` with the optional `:cbor` dependency,
+`arrow_ipc`, `opaque`, `empty`). Without a bundle entry nothing is
+subscribed or published. Each component reads the cached bundle at
+start and is handed every new one; it then unsubscribes what is gone
+and subscribes what is new.
 
 #### `SootDeviceProtocol.Shadow.Sync`
 
-Reconciles desired and reported state for the device's shadow. On
-boot:
+Keeps the device's shadow in step with the backend's
+(`AshMqtt.Runtime.ShadowListener` on the other side). With `<base>`
+from `shadow.json`:
 
-1. Subscribes to `<base>/desired` and `<base>/delta`.
-2. Reads persisted shadow from local storage (a file under
-   `:persistence_dir`).
-3. Publishes `<base>/reported` with the persisted state.
+| topic             | direction | meaning                                             |
+|-------------------|-----------|-----------------------------------------------------|
+| `<base>/desired`  | in        | the complete desired state                          |
+| `<base>/delta`    | in        | the desired attributes whose reported value differs |
+| `<base>/reported` | out       | the device's complete reported state                |
+| `<base>/get`      | out       | "send me the desired state"                         |
 
-On `<base>/desired` updates:
+At start the reported state is read from storage. Whenever the
+declaration is usable and on every MQTT (re)connect the process
+subscribes to `desired` and `delta`, publishes `reported` (unless
+empty) and then `get`, which the backend answers on `desired`.
 
-* Diffs against current reported state.
-* Calls each registered handler for changed top-level keys.
-* On handler success, updates persisted state and publishes
-  `<base>/reported`.
-* On handler error, leaves reported as-is and logs.
+For every key of a `desired` or `delta` message the handler registered
+for it is called (changed or not, so handlers are what re-apply state
+after a reboot). What the handlers accept is merged into the reported
+state, persisted and, if anything changed, published. A handler that
+returns `{:error, reason}` leaves the reported value as it was; the
+backend then repeats the difference in `delta` after each report.
 
-On `<base>/delta` (server's view of difference):
-
-* Same as `<base>/desired` but for keys the server explicitly flagged.
+Keys outside the bundle's `desired_attributes` are ignored;
+`report/3` refuses a key outside `reported_attributes`.
 
 API:
 
-* `start_link/1` with `:base_topic`, `:storage`, `:handlers` (a
-  `%{key => handler_fun}` map).
-* `report/2` — push a reported-state update for `key`. Used by code
-  outside the desired-state flow (e.g. uptime counter).
-* `current/1` — read the device's current view of reported state.
+* `start_link/1` with `:mqtt_client`, `:storage`, `:handlers` (a
+  `%{key => handler_fun}` map; handlers are `(value, meta) -> :ok |
+  {:ok, accepted} | {:error, reason}`), and `:resource` when the
+  bundle declares more than one shadow.
+* `report/3` — server, key, value: a reported-state update from
+  outside the desired-state flow (e.g. an uptime counter).
+* `current/1` — the device's current view of reported state.
 
 #### `SootDeviceProtocol.Commands.Dispatcher`
 
-Subscribes to `<command_topic>` patterns from the contract's
-`commands.json`. On inbound:
+Receives the commands the backend sends this device (declared with
+`ash_mqtt`'s `command`, listed in `commands.json`) and runs the
+handlers registered for them by command name. On inbound:
 
-* Validates payload against `payload_format` declared in the bundle.
+* Decodes the payload in the command's `payload_format`; a body that
+  does not decode is answered with an `invalid_payload` error.
 * Calls the registered handler for that command.
-* Publishes a reply if the request had `response_topic` and
-  `correlation_data`.
+* For a `reply: true` command, publishes the result on the request's
+  MQTT 5 response topic (`<topic>/reply/<id>`) with its correlation
+  data, in the declared `reply_format`. Every reply carries the user
+  property `soot-status` (`ok` or `error`); a JSON reply without
+  content is `{"ok": true}`, an error
+  `{"ok": false, "error": code, "reason": text}`.
 
 API:
 
-* `start_link/1` with `:commands` (a `%{name => handler_fun}` map).
-* `register/3` — add a command at runtime.
+* `start_link/1` with `:handlers` (a `%{name => handler_fun}` map).
+* `register/3` — add a handler at runtime.
 
-Operator-supplied handlers are pure functions of `(payload, meta) ->
+Operator-supplied handlers are functions of `(payload, meta) ->
 {:reply, body} | :ok | {:error, reason}`. The dispatcher takes care
-of correlation and reply-topic publication.
+of correlation and reply-topic publication. A handler without a
+command in the bundle is not subscribed anywhere, and a bundle command
+without a handler goes unanswered; both are logged.
+
+#### `SootDeviceProtocol.Actions` and `SootDeviceProtocol.Topics`
+
+The other two kinds of MQTT declaration in the bundle:
+
+* `Actions.call/4` publishes a request to an *action* the backend
+  serves (`actions.json`) and, for one with a reply, waits for
+  `{"ok": true, "result": ...}` / `{"ok": false, "error": ...}` on
+  `<topic>/reply/<id>` up to the declared timeout.
+* `Topics` publishes and subscribes to the plain topics of
+  `topics.json` by their `as` name, in the declared direction.
 
 #### `SootDeviceProtocol.Telemetry.Pipeline`
 
@@ -222,11 +286,32 @@ Each stream runs in one of two modes:
   when a metric is defined for it.
 
 A stream uploads nothing until the contract bundle has supplied its
-fingerprint and descriptor. Response handling: transient HTTP errors
-keep the data and back off; `409` (fingerprint mismatch or sequence
-regression) triggers a contract refresh; `410` / `423` (stream
-retired / paused) stop uploads for that stream until the contract
-says otherwise.
+fingerprint and descriptor, nor before the device is enrolled or its
+clock is set. A batch is fixed before it is first sent (rows and
+sequence range are persisted as the stream's pending batch) and every
+retry, also after a restart, sends exactly those bytes; the backend
+acknowledges an identical retry without storing it again
+(`SPEC.md` §5.3). An immediate stream reserves sequence numbers in
+blocks (default 100) so it does not write storage per row: after a
+crash the numbering has a gap, never a repeat.
+
+Response handling:
+
+* `409 fingerprint_mismatch` — a contract refresh is requested and the
+  stream backs off; a pending batch is rebuilt from Mobius under the
+  new schema.
+* `409 sequence_regression` — the backend has seen a higher sequence
+  than the device remembers (its storage was lost). The stream's
+  numbering jumps past the reported `seen_high_water` and the same
+  rows are sent again under new numbers.
+* `400 invalid_body`, `413` — the backend will never take this batch;
+  it is dropped and the stream moves on.
+* `410`, or `423` with status `retired` — the stream is gone: a
+  refresh is requested and the stream backs off. `423` otherwise
+  (paused) is retried.
+* `429`, and `503` with `retry-after` — retried after that delay.
+* anything else, and transport errors — the data is kept and retried
+  with capped exponential backoff.
 
 API:
 
@@ -239,43 +324,66 @@ API:
 #### `SootDeviceProtocol.Contract.Refresh`
 
 Periodically (default every 5 min, configurable) GETs
-`/.well-known/soot/contract`; if the manifest's fingerprint differs
-from the locally-cached one, fetches the asset paths it cares about
-and verifies the manifest signature against the trust chain it
-already has. On success:
+`/.well-known/soot/contract`, presenting the enrolled client
+certificate (it makes no request before enrollment); if the manifest's
+fingerprint differs from the locally-cached one, fetches the assets
+and verifies the manifest signature against what the device trusts.
+On success:
 
-* Reconfigures the MQTT client's subscriptions per the new
-  `topics.json`.
-* Hands the bundle to the telemetry pipeline
+* Persists the new bundle locally.
+* Hands it to the MQTT client (broker address) and to shadow,
+  commands, actions and topics, which move their subscriptions to the
+  new declarations.
+* Hands it to the telemetry pipeline
   (`Telemetry.Pipeline.apply_contract/2`), which takes each stream's
   fingerprint and schema descriptor from it.
-* Persists the new bundle locally.
 
 On failure (network, signature mismatch): retries with backoff;
 keeps using the previous bundle until refresh succeeds.
+
+Trust (`SootDeviceProtocol.Trust`): trusted are the `:trust_pems` each
+component is started with (the anchors in the firmware, for good) plus
+the CA certificates in `pki/trust_chain.pem` of the last bundle the
+device verified. A bundle is verified against what was trusted before
+it arrived, so a trusted CA can introduce its successor (publish a
+bundle signed by the old CA that lists both, then sign with the new
+one), while a bundle signed by an unknown CA is rejected and teaches
+nothing. A device that was offline for the whole overlap cannot
+follow. Certificate revocation lists are not checked on the device
+(`pki/crl_url.txt` is readable, nothing fetches it); a compromised
+issuing CA is rotated out of the trust chain.
 
 API:
 
 * `start_link/1` with `:url`, `:trust_pems`, `:storage`,
   `:on_change` callback.
-* `force_refresh/0` — used by the telemetry pipeline when it gets a
+* `current/1` — the verified bundle, if any; `refresh/1`.
+* `force_refresh/1` — used by the telemetry pipeline when it gets a
   fingerprint-mismatch rejection.
 
 #### `SootDeviceProtocol.Enrollment`
 
 Bootstrap: on first boot, the device has a bootstrap cert (burned
 in at manufacturing time, or shipped via the operator's
-provisioning channel). It generates a fresh keypair and submits a
-CSR to `POST /enroll` along with the bootstrap-cert-authenticated
-mTLS connection. Receives the operational cert chain, persists it,
-and switches subsequent connections to the new identity.
+provisioning channel) and a single-use enrollment token. It generates
+a fresh keypair and submits a CSR with the token to `POST /enroll`
+over a connection authenticated with the bootstrap certificate. Only
+the public key of the CSR matters: the backend writes the names
+itself. The answer carries the operational certificate and chain plus
+`device_id`, `tenant_id`, `serial` and `identity_uri`; the certificate
+says the same (subject `/O=<tenant_id>/CN=<device_id>`, URI SAN
+`urn:soot:tenant:<tenant_id>:device:<device_id>`). Certificate, key
+and the two ids are persisted and every later connection (contract,
+ingest, MQTT) uses that identity. A connection opened before
+enrollment is never reused afterwards.
 
 API:
 
 * `start_link/1` with `:bootstrap_cert`, `:bootstrap_key`,
-  `:enroll_url`, `:storage`.
-* `enrolled?/0` — boolean; used by the supervisor to decide whether
-  to start the operational stack.
+  `:enrollment_token`, `:enroll_url`, `:trust_pems`, `:storage`.
+* `enrolled?/1`, `ensure_enrolled/1`.
+* `operational_identity/1`, `read_identity/1` — certificate, key,
+  chain, `device_id`, `tenant_id`.
 
 ### 5.2 Storage abstraction
 
@@ -290,19 +398,25 @@ across reboots take a storage handle in their start_link opts.
 
 ```
 SootDeviceProtocol.Supervisor (:rest_for_one)
-├─ Enrollment   (if not enrolled, blocks the rest)
+├─ Enrollment
 ├─ MQTT.Client
 ├─ Contract.Refresh
 ├─ Shadow.Sync
 ├─ Commands.Dispatcher
+├─ Actions
+├─ Topics
 └─ Telemetry.Pipeline
 ```
 
 `:rest_for_one` so a transport layer crash takes the dependent
-processes down with it. Storage is opened by the caller and passed
-in. Mobius is started by the caller before this supervisor and named
-through the pipeline's `:mobius` option; the protocol layer never
-starts it.
+processes down with it. Everything is started at once: until
+enrollment has stored a certificate the contract refresher and the
+pipeline make no request (telemetry is queued) and the MQTT client
+does not connect; when enrollment succeeds it tells them. Every
+component except enrollment is left out when its option is absent.
+Storage is opened by the caller and passed in. Mobius is started by
+the caller before this supervisor and named through the pipeline's
+`:mobius` option; the protocol layer never starts it.
 
 ### 5.4 On-device data — Mobius and Arrow
 
@@ -392,7 +506,7 @@ defmodule MyDevice do
   end
 
   commands do
-    handle :reboot, &MyDevice.handle_reboot/2, payload_format: :empty
+    handle :reboot, &MyDevice.handle_reboot/2
   end
 
   telemetry do
@@ -441,8 +555,20 @@ components:
   `MyDevice.health/0` returns its status; findings are also emitted
   as `:telemetry` events. Delivering alerts is the application's job.
 
-MQTT connection options are not part of the DSL; they are passed
-when the device is started (`{MyDevice, mqtt: [...]}`).
+Nothing about MQTT has to be declared: the device connects to the
+broker the contract bundle names, as itself (§5.1), and `shadow`,
+`commands`, `topics` and `call_action/3` work on the topics and in the
+formats the bundle declares; a `handle` or `on_change` is matched by
+name. An optional `mqtt do host ...; port ...; tls ...;
+trust_pem_path ... end` block overrides the bundle's broker, and
+`mqtt: false` at start leaves MQTT out. A device that uses MQTT adds
+`{:emqtt, "~> 1.16"}` to its own dependencies; `soot_device` does not
+pull the NIF in.
+
+`constant field, value` sets a fixed column of a stream;
+`max_age:` on a `:last_value` metric says how long a reported value
+stays valid (default: the stream's resolution), so a sensor that
+stopped reporting yields nulls instead of a flat line.
 
 ### 6.2 Compile-time generation
 
@@ -583,16 +709,19 @@ default dependency set has one. The only NIF is behind the optional
 
 ### 10.1 Observability
 
-The same `:telemetry` events backend-side: each component emits
-events for connect/disconnect/publish/subscribe. Operators wire to
-their preferred handler.
+Each component emits `:telemetry` events (enrollment, contract
+refresh, MQTT connect/disconnect/publish/subscribe, shadow, commands,
+telemetry uploads and drops); `SootDeviceProtocol.Events` is the
+catalog. The library attaches no handlers; operators wire the events
+to their preferred one.
 
 ### 10.2 Audit
 
 Devices don't ship audit logs to the backend on every action; they
-emit shadow `reported` updates for state-changing events. The audit
-trail lives in `ash_paper_trail` on the backend, populated from
-shadow updates.
+emit shadow `reported` updates for state-changing events. An audit
+trail of those on the backend (for example `ash_paper_trail` on the
+shadow resource) is the operator's to add; the framework does not
+wire one.
 
 ### 10.3 Testing strategy
 

@@ -14,29 +14,56 @@ soot.install`).
 
 ### Added
 - `mix soot.install`, the composing igniter installer. On top of the
-  per-library installers it generates an example MQTT shadow resource
-  (`--example`, default on), generates `<App>.DeviceListener`, an HTTPS
+  per-library installers it generates the example MQTT resources
+  (`--example`, default on: the domain `<App>.Devices` with a
+  `DeviceShadow` and a `DeviceCommands` resource declaring a `ping`
+  command, matching the device `soot_device.install` generates),
+  `<App>.Mqtt` (see below), and `<App>.DeviceListener`, an HTTPS
   listener that asks for a client certificate (devices reach `/enroll`,
-  `/ingest` and `/.well-known/soot/contract` there, default port 4443),
-  writes broker, ClickHouse and listener settings into
-  `config/runtime.exs`, and turns
-  the generated `User` into an admin-only actor (`:role`, `:tenant_id`,
-  `:register_admin`, registration disabled).
+  `/ingest` and `/.well-known/soot/contract` there, default port 4443);
+  mounts `/crl` (`AshPki.Plug.CRL`); writes into `config/runtime.exs`
+  the broker address for the contract bundle (`config :soot_contracts,
+  :broker`), `config :ash_pki, :crl_base_url`, the `/broker/auth`
+  secret, the backend's MQTT connection, ClickHouse and listener
+  settings; queues one migration, `install_soot`, for everything the
+  composed installers generated; and turns the generated `User` into
+  an admin-only actor (`:role`, `:tenant_id`, `:register_admin`,
+  registration disabled).
+- `Soot.MQTT` and `Soot.ShadowStore`, the backend's side of MQTT: one
+  supervised broker connection (`emqtt`, now a dependency), the
+  `AshMqtt.Shadow.Store` over `SootCore.Shadows` behind
+  `AshMqtt.Runtime.ShadowListener`, the action listener (with a share
+  group when configured), `publish_desired/2` as a
+  `config :soot_core, :shadow_desired_subscribers` entry, and
+  `send_command/6`. The application starts whether or not the broker is
+  reachable. The generated `<App>.Mqtt` wraps it
+  (`<App>.Mqtt.send_command/5`), configured from `SOOT_MQTT_URL`,
+  `_USERNAME`, `_PASSWORD`, `_CA`, `_SHARE_GROUP`.
 - `mix soot.seed`: default tenant (linked to its issuing CA) and admin
   user; with `--demo` a batch of devices, each `:bootstrapped` with a
   bootstrap certificate and a single-use enrollment token written to
-  `priv/pki/devices/<serial>/`.
+  `priv/pki/devices/<serial>/`. It also publishes the issuing CA's
+  first revocation list, so the CRL distribution point in issued
+  certificates answers.
 - `mix soot.broker.push_emqx`: loads the rendered EMQX rules into a
   running broker through `AshMqtt.BrokerConfig.EMQX.Api`.
 - `mix soot.gen.phoenix_test`: a `phoenix_test` suite for a generated
   project; it now also sets `config :phoenix_test, endpoint:`.
-- `--backend-user` on `mix soot.broker.gen_config`.
+- `--backend-user`, `--identity certificate|credentials`,
+  `--omit-unenforceable`, `--acl-file`, `--password-file` and
+  `--backend-listener` on `mix soot.broker.gen_config`.
 - The integration test (`scripts/integration_e2e.sh`,
   `.github/workflows/integration.yml`): the README Quickstart against
-  real Postgres, ClickHouse and EMQX / Mosquitto; the device runtime
-  enrolling, fetching the contract and uploading Arrow telemetry that
-  is read back from ClickHouse (`scripts/e2e_device.exs`); the
-  generated ACL enforced by the broker; a Nerves firmware build.
+  real Postgres, ClickHouse and EMQX / Mosquitto; the broker set up for
+  client certificates by the generated backend's tasks (on EMQX with
+  the HTTP authenticator asking the running backend's `/broker/auth`);
+  the device runtime enrolling, fetching the contract, uploading Arrow
+  telemetry that is read back from ClickHouse, and over MQTT with its
+  enrolled certificate reporting shadow state into Postgres, receiving
+  desired state and deltas and answering a command
+  (`scripts/e2e_device.exs`); what another device's certificate can
+  and cannot do on each broker; a backend restart (sequence high-water
+  marks and shadow state survive); a Nerves firmware build.
 - `docs/POLICY-SPEC.md`.
 
 ### Changed
@@ -44,8 +71,19 @@ soot.install`).
   Dependencies are on their current lines (Ash 3.39, igniter 0.9).
 - `mix soot.broker.gen_config` writes `emqx_acl.conf` (EMQX
   authorization rules) instead of `emqx.json`, following `ash_mqtt`.
-  Both ACLs are deny-by-default and bind the username to the tenant
-  and the client id to the device.
+  Both ACLs are deny-by-default and, by default, take the device id
+  from the client certificate's common name (`--identity
+  certificate`). The bundled `mosquitto.conf` is the configuration
+  that goes with that: a listener that requires a certificate and uses
+  its common name as username, and a password listener for the
+  backend.
+- The example shadow declares `identify`, `firmware_version` and
+  `uptime_s` (it used to declare `weather_*` keys no device handled)
+  and lives in a domain of the application; `mix soot.seed --demo`
+  seeds `{identify: false}` as desired state.
+- `mix soot.install` no longer writes `config :ash_mqtt, broker_url /
+  ca_path / cert_path / key_path` (`SOOT_BROKER_URL` and friends):
+  nothing read them.
 - The Quickstart needs `--install gettext@1.0.2,soot@...` (`cinder`
   requires `gettext ~> 1.0.0`); the `db_connection@2.9.0` pin is no
   longer needed and now breaks dependency resolution.
@@ -70,8 +108,11 @@ soot.install`).
   `soot_device`. The backend reaches ClickHouse through the `:ch`
   driver only. Workflow monitors (planned) keep their sliding windows
   in plain process memory.
-- The integration test brokers require authentication and deny by
-  default; the workflow runs on every push and pull request.
+- The integration test brokers require client certificates from
+  devices and deny by default; the workflow runs on every push and
+  pull request.
+- CI runs on `ubuntu-24.04` (the `quicer` NIF behind `emqtt` does not
+  build with GCC 15).
 
 ### Removed
 - `mix soot.new` and its templates.

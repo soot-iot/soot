@@ -15,7 +15,19 @@ manifest and an installer disagree, the installer wins. Known
 differences: the seed task is `mix soot.seed [--demo]` (called
 `mix soot.seed --demo` when this was written), it leaves the demo
 devices `:bootstrapped` with enrollment material on disk rather than
-`:operational`, and there is no `--simulator` (§8).
+`:operational`, and there is no `--simulator` (§8). Each installer
+generates a domain of the application (`<App>.Pki`, `<App>.Fleet`,
+`<App>.Telemetry`, `<App>.Contracts`, `<App>.SootSegmentsResources`)
+instead of registering a library domain such as `SootCore.Domain`;
+the telemetry stream, schema and ingest-session rows are Postgres
+resources of the application; one migration, `install_soot`, covers
+the install. The example MQTT resources are
+`<App>.Devices.DeviceShadow` (desired `identify`; reported `identify`,
+`firmware_version`, `uptime_s`) and `<App>.Devices.DeviceCommands`
+(`ping`) in the domain `<App>.Devices`, not the `weather_*` shadow
+keys of §4; and `soot.install` also generates `<App>.Mqtt`, mounts
+`/crl` and writes the broker and CRL settings (see the `soot` README,
+"What the installer does").
 
 ## 1. Purpose
 

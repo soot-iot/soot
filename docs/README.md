@@ -12,7 +12,7 @@ right.
 | [POLICY-SPEC.md](POLICY-SPEC.md) | Authorization: Device / System / User actors, default policies, no-bypass lint | Implemented in the backend libraries; shared `soot_credo` and admin role policies planned |
 | [UI-SPEC.md](UI-SPEC.md) | Installer composition, generated project shape, admin UI | Mostly implemented; exceptions listed at its top |
 | [GENERATOR-SPEC.md](GENERATOR-SPEC.md) | File-by-file manifest of what each installer generates | Implemented |
-| [INTEGRATION-SPEC.md](INTEGRATION-SPEC.md) | The end-to-end integration test (`scripts/integration_e2e.sh`) | Partly implemented |
+| [INTEGRATION-SPEC.md](INTEGRATION-SPEC.md) | The end-to-end integration test (`scripts/integration_e2e.sh`) | Implemented, except a booted device |
 | [SCALING.md](SCALING.md) | Single-node ceilings and how to lift each one | Guidance; numbers are envelopes, not benchmarks |
 | [SPEC-2.md](SPEC-2.md) | Backend roadmap after v0.1: hardening, operations features, scale-out | Mostly planned |
 | [WORKFLOW-SPEC.md](WORKFLOW-SPEC.md) | Workflow engine (`soot_workflows`) | Planned; nothing built |
