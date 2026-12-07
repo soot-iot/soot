@@ -46,8 +46,7 @@ defmodule Soot.MixProject do
   defp package do
     [
       licenses: ["MIT"],
-      files:
-        ~w(lib priv docs .formatter.exs mix.exs README.md LICENSE* CHANGELOG*),
+      files: ~w(lib priv docs .formatter.exs mix.exs README.md LICENSE* CHANGELOG*),
       links: %{
         "GitHub" => @source_url,
         "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"
