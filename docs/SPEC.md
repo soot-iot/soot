@@ -1,6 +1,6 @@
 # Soot — IoT Framework on Ash — Specification
 
-**Status:** Draft v1
+**Status:** Backend v0.1. §5.1–§5.8 are implemented in the repositories named in §4 (each library's README is authoritative for exact module, option and task names; this document is the design they were built from). §3 "Scaling exit" is documented, not built. §6 (device side) is implemented in `soot_device_protocol` and `soot_device` and specified in `DEVICE-SPEC.md`. Individual items that were specified here but not built are marked *(planned)* or *(not built)* inline.
 **Audience:** Library implementers (including Claude Code instances picking up phase work)
 
 ## 1. Purpose
@@ -9,7 +9,7 @@ A framework and library set for building IoT systems on Elixir + Ash that enshri
 
 The system developer using this framework builds a normal Ash application. They get device, tenant, certificate, telemetry stream, and segment resources out of the box, plus a Cinder-based admin UI to drop into their own Phoenix LiveView app, plus generated broker config and ClickHouse migrations. They keep all of Ash's flexibility for their domain-specific resources.
 
-This spec covers the **backend** in detail. Device-side libraries are sketched at the architecture level only; they will be specified separately once the backend stabilizes.
+This spec covers the **backend** in detail. Device-side libraries are sketched at the architecture level only (§6); `DEVICE-SPEC.md` specifies them.
 
 ## 2. Principles
 
@@ -34,7 +34,7 @@ This spec covers the **backend** in detail. Device-side libraries are sketched a
    │ Devices │◀────────────▶│ EMQX / Mosquitto │           │ ClickHouse │
    └────┬────┘              └────────┬─────────┘◀────┬─────└────────────┘
         │                            │ broker          │
-        │ mTLS HTTP/2 (Arrow)        │ rules /         │ TLS, service user,
+        │ mTLS HTTPS (Arrow)         │ rules /         │ TLS, service user,
         │                            │ webhooks        │ generated DDL
         │                            │                 │
         ▼                            ▼                 │
@@ -47,7 +47,7 @@ This spec covers the **backend** in detail. Device-side libraries are sketched a
 
 - **Devices** authenticate to broker and ingest endpoint with the same mTLS identity.
 - **MQTT** carries commands, shadow updates, alerts, and low-volume events. JSON or CBOR payloads where rule-engine introspection helps; opaque payloads where it doesn't.
-- **Arrow ingest endpoint** is hosted by the Ash app itself in the lean topology. Long-lived HTTP/2 connections per device, Arrow IPC batches over the wire, bulk-inserted into ClickHouse via the `ch` driver (native protocol).
+- **Arrow ingest endpoint** is hosted by the Ash app itself in the lean topology. Devices POST Arrow IPC stream batches over mTLS; each request body is forwarded to ClickHouse unopened as one `INSERT ... FORMAT ArrowStream` through the `ch` driver (ClickHouse's HTTP interface).
 - **Broker rules / webhooks** push semantically meaningful events (alerts, state transitions) back into the Ash app over HTTP for normal action handling.
 - **ClickHouse** is reached via TLS with a single service user from the Ash app. Per-device authorization happens in the app before insert; ClickHouse does not need per-device identity.
 - **Admin UI** is composed by the operator using Cinder components shipped by `soot_admin`, hosted in their own Phoenix LiveView app.
@@ -180,11 +180,11 @@ defmodule MyApp.Device.Shadow do
 end
 ```
 
-**Compile target:** EMQX rule definitions (pushed via REST API at deploy or boot) and Mosquitto ACL files (rendered to disk).
+**Compile target:** EMQX authorization rules and rule-engine definitions (applied to a running broker through its REST API with `mix soot.broker.push_emqx`) and Mosquitto ACL files (rendered to disk). `ash_mqtt`'s README describes the exact EMQX output.
 
 **ACL generation:** Resource policies → topic ACLs. A policy that filters by tenant becomes a topic-level ACL keyed on the cert's tenant SAN.
 
-**Schema validation:** For `:json`, `:cbor`, `:protobuf` payloads the broker rule engine can validate via schema registry. For `:arrow_ipc` and `:opaque`, validation is deferred to whoever consumes the topic (typically the ingest endpoint, not via this library).
+**Schema validation** *(planned; no schema-registry integration is built)*: For `:json`, `:cbor`, `:protobuf` payloads the broker rule engine can validate via schema registry. For `:arrow_ipc` and `:opaque`, validation is deferred to whoever consumes the topic (typically the ingest endpoint, not via this library).
 
 #### Layer B: Action invocation over MQTT
 
@@ -243,10 +243,10 @@ end
 
 **Ingest endpoint (`/ingest/:stream_name`):**
 
-- Bandit/Plug, HTTP/2, mTLS-terminated by `AshPki.Plug.MTLS`.
-- Long-lived connection; many Arrow IPC batches per connection.
-- Batch metadata in HTTP headers or trailing metadata frame: `x-stream`, `x-schema-fingerprint`, `x-sequence-start`, `x-sequence-end`.
-- Per-device policy resolved on connection open (cached, refreshed on Ash change events).
+- A Plug (`SootTelemetry.Plug.Ingest`) mounted in the operator's endpoint behind `AshPki.Plug.MTLS`.
+- One `POST` per batch; the body is an Arrow IPC stream, forwarded to ClickHouse unopened (`INSERT ... FORMAT ArrowStream`, with `server_set` columns added by the server).
+- Batch metadata in HTTP headers: `x-stream`, `x-schema-fingerprint`, `x-sequence-start`, `x-sequence-end`.
+- Per-device policy resolved per request from the client certificate.
 - Schema fingerprint validated against `Telemetry.Schema.active_for(stream)`. Mismatch → reject batch with structured error including current expected fingerprint and a hint URL where the device can fetch the new schema descriptor.
 - Sequence number tracked per (device, stream); regression beyond a small window logged and rejected.
 - Server-set fields (`ingest_ts`, `tenant_id`) are projected onto the Arrow batch in-memory before insert.
@@ -286,7 +286,7 @@ end
 - Changing a segment definition does **not** silently invalidate historical data.
 - New version creates a new MV with a date floor (no backfill by default).
 - Old MV is marked deprecated; operator decides retention.
-- Backfill is an explicit action: `Segment.backfill(version_id, from: ~D[2024-01-01])`.
+- Backfill is explicit: `mix soot_segments.gen_backfill --segment <module> --from <ts>` renders the `INSERT INTO ... SELECT` statement and the operator runs it. (Specified originally as a `Segment.backfill/2` action; the framework does not execute ClickHouse DDL/DML for segments itself.)
 
 **Mix tasks:**
 
@@ -295,8 +295,8 @@ end
 
 **Query helpers:**
 
-- `Segment.query(name, range, dims)` — typed query builder against the MV, returning Ash-style results.
-- Cinder-friendly: `Segment.cinder_query(name, range)` returns a query usable directly in Cinder tables.
+- `SootSegments.Query.sql(segment, from:, until:, dims:)` — composes SQL against the segment's current MV and returns the SQL string; running it is the caller's job. (Specified originally as a typed query returning Ash-style results; that is not built.)
+- Cinder-friendly: `SootSegments.Query.cinder/2` returns `%{sql:, params:, columns:}` for the operator's Cinder helper.
 
 **Non-goals for v1:** cross-segment joins, ad-hoc segment creation via UI, segment definitions over non-telemetry resources.
 
@@ -328,8 +328,8 @@ The bridge between backend and device. **Read-only** from the device's perspecti
 
 **Why this is the right shape:**
 
-- Devices using `soot_device` (future high-level package) consume the bundle to generate local Ash resources for shadow, local Telemetry.Stream definitions for Dux upload, and command handlers.
-- Devices using lower-level Elixir/Nerves code consume the same bundle to configure their own MQTT subscriptions and Dux schemas.
+- Devices using `soot_device` (the declarative device package) take shadow and command topics and each telemetry stream's fingerprint and schema descriptor from the bundle; the descriptor drives the Arrow encoding of uploads.
+- Devices using lower-level Elixir/Nerves code (`soot_device_protocol`) consume the same bundle to configure their own MQTT subscriptions and upload schemas.
 - Devices using non-Elixir runtimes (C, Rust, embedded) consume the JSON manifests directly.
 - The backend never special-cases the device implementation. One contract, many runtimes.
 
@@ -360,32 +360,33 @@ Cinder-based building blocks for the operator's Phoenix LiveView admin app.
 
 - Pulls in all of the above with sensible defaults.
 - Mix tasks:
-  - `mix soot.new` — generate a fresh project with the framework wired up.
-  - `mix soot.broker.gen_config` — render EMQX or Mosquitto config from current resources.
-  - `mix soot.demo` — spin up a demo with a couple of simulated devices for local development. **(Deferred; not shipped in v0.1.)**
+  - `mix soot.install` (run through `mix igniter.new ... --install soot`) — compose every library's installer into a Phoenix project. This replaced the originally specified `mix soot.new` generator; see `UI-SPEC.md`.
+  - `mix soot.broker.gen_config` — render EMQX or Mosquitto config from current resources; `mix soot.broker.push_emqx` applies the EMQX output to a running broker.
+  - `mix soot.seed [--demo]` — default tenant and admin user, optionally a demo fleet.
+  - `mix soot.demo` — spin up a demo with a couple of simulated devices for local development. *(Not built.)*
 - Documentation:
   - Quickstart from clean repo to working mTLS + telemetry in <30 minutes.
   - Honest scaling cliff doc: "this topology serves N devices / M msg/sec; here's what to change at each ceiling."
   - Device-side integration guide (forward-looking, points at the contracts bundle).
   - Migration paths for breaking changes.
 
-## 6. Device-Side (Forward-Looking)
+## 6. Device-Side
 
-Not built in the initial phases. Architecture sketched here so backend decisions don't paint device-side into a corner.
+**Status:** implemented in `soot_device_protocol` (imperative layer) and `soot_device` (declarative layer). This section is the architecture; `DEVICE-SPEC.md` is the library-level specification.
 
 ### The imperative layer is the implementation; the declarative layer orchestrates it
 
 The device-side stack is a single runtime with two ways to configure it.
 
-The **imperative layer** (`soot_device_protocol`, future) contains the actual working code: an MQTT client wrapper that handles enrollment and reconnect, a shadow sync engine, a command dispatcher with correlation handling, a Dux-backed telemetry pipeline (local DuckDB buffer plus upload over HTTP/2 ingest or ADBC), a contract bundle fetcher and reconciler. It exposes Elixir behaviors so each piece is replaceable, and it ships working default implementations of all of them. A developer using this layer writes plain Elixir/Nerves code that calls into these components, configures them with their device's specifics, and implements callbacks for application logic.
+The **imperative layer** (`soot_device_protocol`) contains the actual working code: enrollment, an MQTT client wrapper that handles reconnect, a shadow sync engine, a command dispatcher with correlation handling, a telemetry pipeline (numeric data stored on the device in Mobius, uploaded to the ingest endpoint as Arrow IPC batches), a contract bundle fetcher and reconciler. It exposes Elixir behaviors so each piece is replaceable, and it ships working default implementations of all of them. A developer using this layer writes plain Elixir/Nerves code that calls into these components, configures them with their device's specifics, and implements callbacks for application logic.
 
-The **declarative layer** (`soot_device`, future) is a thin DSL surface that takes resource-style declarations and wires up the imperative components from them. It contains very little runtime code of its own — mostly compile-time generation that produces the same configuration and callback wiring the imperative user would have written by hand. A developer using this layer writes Ash DSLs; the library expands them into calls into the imperative layer.
+The **declarative layer** (`soot_device`) is a thin DSL surface that takes resource-style declarations and wires up the imperative components from them. It contains very little runtime code of its own — mostly compile-time generation that produces the same configuration and callback wiring the imperative user would have written by hand. A developer using this layer writes a Spark DSL module; the library expands it into calls into the imperative layer. It is also where the application-level telemetry decision is made: which streams are reported immediately and which are batched.
 
 Both surfaces run **the same code paths on the device**. The DSL user simply didn't have to type as much. The imperative user has more flexibility to interpose custom behavior, swap component implementations, or handle edge cases the DSL doesn't anticipate. Neither user is "going around" the other; they're using the same machine through different interfaces.
 
 This shape has consequences:
 
-- The substantive engineering effort is in the imperative layer. The declarative layer, when it comes, is mostly DSL design and code generation.
+- The substantive engineering effort is in the imperative layer. The declarative layer is mostly DSL design and code generation.
 - Mixing surfaces within a single device is fine and expected. A developer can declare 90% of their device with the DSL and drop into imperative calls for the 10% that needs custom handling.
 - The protocol contract is enforced by the imperative layer's implementations, not by either surface independently. There is no way to use the framework and accidentally violate the protocol, because the only code that talks to the broker, the ingest endpoint, and the contract bundle is in the imperative layer.
 
@@ -396,18 +397,20 @@ The five behaviors any participating device honors:
 1. **Identity:** operate with an mTLS cert from the framework's PKI. Honor enrollment flow on first boot.
 2. **Shadow:** subscribe to desired topic, publish to reported topic, reconcile on delta. Persistence of last-known shadow recommended but not required.
 3. **Commands:** subscribe to command topics, dispatch to handlers, publish responses with correlation IDs and content type.
-4. **Telemetry:** produce Arrow batches conforming to the active schema, include monotonic sequence numbers per stream, deliver via the ingest endpoint (default) or via Dux's ADBC path (when devices have direct ClickHouse identity, which is rare). Buffer locally during connectivity loss.
+4. **Telemetry:** produce Arrow IPC stream batches conforming to the active schema, include monotonic sequence numbers per stream, deliver them to the ingest endpoint. Keep data on the device during connectivity loss.
 5. **Contract refresh:** poll or subscribe for contract bundle changes, reconfigure on bundle version change. Handle schema-mismatch rejections from the ingest endpoint by fetching the new bundle.
 
 The imperative layer ships working implementations of all five, exposed as behaviors so they can be replaced piecewise. The declarative layer wires them up from DSL declarations. A non-Elixir device implementation (C, Rust, embedded) consumes the contract bundle directly and implements these behaviors in its own runtime; it cannot use the imperative layer but it must honor the same five behaviors at the wire level.
 
-### Why Dux fits naturally
+### Device telemetry: Mobius on the device, Arrow on the wire
 
-- Speaks Arrow natively (DuckDB internals), so the device's local storage format is the wire format — no marshaling overhead.
-- ADBC ClickHouse driver gives a wire-compatible upload path: the same Arrow batches that populate the local DuckDB can be uploaded as ADBC batches to ClickHouse, *or* sent over the Ash app's HTTP/2 ingest endpoint with mTLS. Default is the ingest endpoint; ADBC-direct is an option for deployments that grant devices direct ClickHouse identity.
-- Local query capability (DuckDB) means devices can do edge-side aggregation before upload, reducing bandwidth. This is a feature of the Dux integration regardless of which surface configured it.
+- **Mobius is the on-device store** for numeric data, sensor readings and device metrics alike. It is a small pure-Elixir round-robin store fed by ordinary `:telemetry` events, so it adds no NIF and little weight to a Nerves firmware, and it is how Nerves devices already measure themselves.
+- **Aggregation happens on the device.** Mobius keeps tiered history (seconds, minutes, hours, days). A batched stream turns that history into one row per resolution window: last value, counter/sum increase, or summary statistic per field. This is what keeps bandwidth down, and it defines what survives a long outage: whatever resolution the store still holds for that period.
+- **Batches are Arrow IPC streams**, built with a pure-Elixir Arrow library from the stream's schema descriptor in the contract bundle. The backend forwards the body to ClickHouse as `FORMAT ArrowStream` without decoding it, so the device's encoding is the insert format.
+- **The application layer decides what is immediate and what is batched.** In `soot_device` each stream is declared `report :batch` (rows derived from Mobius on an interval; the upload cursor advances only when the backend accepts a batch) or `report :immediate` (each row posted as it is reported, with a small bounded retry outbox). Event-shaped data that does not fit a metrics store uses the immediate mode.
+- **Device health** is watched on the device by MobiusSmarts over the same Mobius history, with a deliberately tame default configuration.
 
-The Dux-backed telemetry pipeline is one of the imperative layer's components. The declarative layer's telemetry DSL configures it; an imperative user calls it directly with their own scheduling and source logic.
+The telemetry pipeline is one of the imperative layer's components. The declarative layer's telemetry DSL configures it; an imperative user calls it directly with their own scheduling and source logic.
 
 ### Why we don't share resource code between backend and device
 
@@ -418,6 +421,8 @@ What is shared is the **protocol and payload contract**, expressed as the contra
 If we ever find we genuinely want to share resource code (after the device-side packages exist and we've felt the pain), we can extract. Premature sharing locks in the wrong abstraction.
 
 ## 7. Build Phases
+
+**Status:** phases 1–6 are built; this section is kept as the record of how the work was cut. Follow-on backend work is in `SPEC-2.md`.
 
 Each phase produces a working demo. Phases are sized to fit a single Claude Code instance unless noted.
 
@@ -470,7 +475,7 @@ Each phase produces a working demo. Phases are sized to fit a single Claude Code
 **Scope:**
 - Resources: Telemetry.Schema, Telemetry.Stream, Telemetry.IngestSession.
 - Arrow schema DSL compiling to actual Arrow schema.
-- `/ingest/:stream_name` HTTP/2 endpoint, mTLS, Arrow IPC batches.
+- `/ingest/:stream_name` endpoint, mTLS, Arrow IPC batches.
 - ClickHouse DDL generator and migration tasks.
 - Schema fingerprinting and version tracking.
 - Sequence number replay protection.
@@ -503,13 +508,13 @@ Each phase produces a working demo. Phases are sized to fit a single Claude Code
 **Scope:**
 - `soot_contracts` — bundle generator, signed manifest, well-known endpoints, diff tooling.
 - `soot_admin` — Cinder components for all resources; LiveView panels.
-- `soot` — umbrella package, broker config templates, `mix soot.new` generator, demo app, scaling cliff documentation.
+- `soot` — umbrella package, broker config templates, project installer (`mix soot.install`; originally specified as a `mix soot.new` generator), demo seed, scaling cliff documentation.
 - HSM/PKCS#11 strategy in `ash_pki` (separate skill area, separate instance).
 - Pre-provisioned cert import end-to-end in `ash_pki`.
 - Verified-header plug variant for cloud LB termination.
 - JWT-based identity escape hatch (alternative to mTLS) for environments without mTLS support.
 
-**Demo target:** `mix soot.new` → working project → operator plugs Cinder admin components into their LiveView app → admin can browse fleet, enroll devices, see telemetry stats, define segments → contract bundle served at well-known endpoint and consumable by a hand-written test device script.
+**Demo target:** `mix igniter.new my_iot --with phx.new --install soot` → working project → operator plugs Cinder admin components into their LiveView app → admin can browse fleet, enroll devices, see telemetry stats, define segments → contract bundle served at well-known endpoint and consumable by a hand-written test device script.
 
 **Owner:** Multiple instances in parallel — umbrella/admin/contracts can be one stream, HSM/import work is a separate skill area for a different instance.
 
@@ -537,7 +542,7 @@ These are explicitly *not* decided and should not block phase work. Revisit afte
 
 - **CBOR vs JSON for MQTT control payloads.** Defaulting to JSON for now; CBOR support is a payload_format option but not the default.
 - **Shadow conflict resolution semantics** beyond simple last-write-wins per attribute. AWS and Azure both have nuanced rules; we may not need to match either.
-- **OTA integration** — assumed NervesHub. Sketch in a follow-up spec; out of scope here.
+- **OTA integration** — assumed NervesHub. Sketched in `SPEC-2.md`; out of scope here.
 - **Edge gateway pattern** — devices behind a gateway that aggregates and forwards. The contract model should accommodate this; defer concrete design.
 - **Time sync** — devices with bad clocks. Dual timestamps (device-reported + server-ingest) are baked in; handling extreme skew is a future concern.
 
