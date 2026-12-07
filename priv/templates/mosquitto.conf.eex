@@ -11,15 +11,18 @@ cafile <%= ca_file %>
 certfile <%= cert_file %>
 keyfile <%= key_file %>
 require_certificate true
-allow_anonymous false
 
-# The certificate's CN becomes the MQTT username. The ACL below takes
-# the username as the tenant id and the client id as the device id, so
-# this only lines up if the certificates clients use for the broker
-# carry the tenant id as CN, and nothing here ties the client id to
-# the certificate. Replace this with the authentication your
-# deployment uses if that does not hold.
-use_identity_as_username true
+# The certificate is what admits a client; there is no password check
+# (which is what `allow_anonymous true` means here, and Mosquitto
+# refuses every named client under `false` without a password file or
+# plugin). A client names itself: username = tenant id, client id =
+# device id, which is what the ACL below matches on. Mosquitto cannot
+# check those against the certificate, so any client holding a
+# certificate from the PKI can claim any tenant and device (see "MQTT
+# identity" in the soot_core README). `use_identity_as_username` is
+# deliberately not set: it would replace the username with the
+# certificate's CN, the device id, and no ACL line would match.
+allow_anonymous true
 
 # ACL rendered from the project's AshMqtt resources.
 acl_file <%= acl_file %>

@@ -19,16 +19,18 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
 
     * `mosquitto.acl`: the ACL file (`AshMqtt.BrokerConfig.Mosquitto`).
     * `mosquitto.conf`: a listener config rendered from the bundled
-      template: mutual TLS on 8883, certificate CN as username, the ACL
-      file above. `--ca-file` / `--cert-file` / `--key-file` point it at
-      the material from `mix ash_pki.init`.
+      template: TLS on 8883 that requires a client certificate from
+      the PKI, and the ACL file above. `--ca-file` / `--cert-file` /
+      `--key-file` point it at the material from `mix ash_pki.init`.
     * `emqx_acl.conf`: EMQX authorization rules
       (`AshMqtt.BrokerConfig.EMQX`). Mount it as EMQX's `etc/acl.conf`
       or load it into a running broker with `mix soot.broker.push_emqx`.
 
   Both ACLs give a client only the topics the resources declare, bound
   to its own username (tenant) and client id (device), and nothing
-  else. `--backend-user` (repeatable) names a username that may use
+  else. Whether a client can claim somebody else's is up to the
+  broker's authentication: see "MQTT identity" in the `soot_core`
+  README (EMQX can bind them to the certificate; Mosquitto cannot). `--backend-user` (repeatable) names a username that may use
   every topic; the backend's own MQTT connection needs one.
 
   Pass `--mosquitto-only` or `--emqx-only` to render just one set.

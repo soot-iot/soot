@@ -141,6 +141,34 @@ defmodule Soot.MixTasksTest do
       end
     end
 
+    test "mosquitto.conf admits clients by certificate and leaves the username to the client" do
+      out = Path.join(@tmp, "broker_conf")
+
+      capture_io(fn ->
+        Mix.Tasks.Soot.Broker.GenConfig.run([
+          "--out",
+          out,
+          "--mosquitto-only",
+          "--resource",
+          "Soot.Test.Fixtures.Device"
+        ])
+      end)
+
+      settings =
+        out
+        |> Path.join("mosquitto.conf")
+        |> File.read!()
+        |> String.split("\n")
+        |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
+
+      assert "listener 8883" in settings
+      assert "require_certificate true" in settings
+      # A username the ACL can match on has to come from the client:
+      # the certificate's CN is the device id, not the tenant.
+      refute Enum.any?(settings, &String.starts_with?(&1, "use_identity_as_username"))
+      assert "acl_file #{Path.join(out, "mosquitto.acl")}" in settings
+    end
+
     test "substitutes --ca-file/--cert-file/--key-file into mosquitto.conf" do
       out = Path.join(@tmp, "broker_paths")
 

@@ -175,16 +175,6 @@ case Enrollment.ensure_enrolled(enrollment) do
   {:ok, :enrolled} ->
     :ok
 
-  {:error, {:enroll_http_error, 400, %{"reason" => ":invalid_json_body"}}} = error ->
-    E2E.fail!("""
-    enrollment failed: #{inspect(error)}
-
-    The backend received the request but found no body. `SootCore.Plug.Enroll`
-    (soot_core) reads the raw request body, and in a Phoenix project the
-    endpoint's Plug.Parsers has already consumed a JSON body by the time the
-    router forwards to it. This needs a fix in soot_core.
-    """)
-
   other ->
     E2E.fail!("enrollment failed: #{inspect(other)}")
 end

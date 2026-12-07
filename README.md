@@ -200,11 +200,25 @@ for itself only.
 
 The rules are only as good as the broker's authentication: it has to
 make sure a client cannot pick another tenant's username or another
-device's client id. How a device's certificate maps to that pair is
-not settled in the framework yet. The bundled `mosquitto.conf` uses
-the certificate CN as the username, which matches the ACL only if you
-issue broker certificates whose CN is the tenant id; the integration
-test authenticates test users by password.
+device's client id. Enrollment issues the operational certificate with
+subject `/O=<tenant id>/CN=<device id>`, and
+[`soot_core`'s "MQTT identity"](https://github.com/soot-iot/soot_core#mqtt-identity)
+describes how a broker ties the two together:
+
+* **EMQX**: its HTTP authenticator asks the backend at
+  `/broker/auth` (`SootCore.Plug.BrokerAuth`, mounted by the installer)
+  whether the certificate belongs to the username and client id the
+  client claims. Set `SOOT_BROKER_AUTH_SECRET` and configure the
+  authenticator as that section describes.
+* **Mosquitto** has no step that sees the certificate together with
+  the username and client id. The bundled `mosquitto.conf` requires a
+  certificate from your PKI, which keeps strangers out, but any
+  enrolled device can claim any tenant and device id: treat a
+  Mosquitto deployment as one trust zone.
+
+The integration test checks the ACLs themselves, with test users
+authenticated by password; it does not run a broker with client
+certificates.
 
 ## Integration test
 
