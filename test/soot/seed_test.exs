@@ -64,6 +64,17 @@ defmodule Mix.Tasks.Soot.SeedTest do
     refute File.exists?(@tmp)
   end
 
+  test "publishes a first revocation list for the issuing CA, once", ctx do
+    ca = create_ca!(ctx)
+    publisher = [actor: AshPki.Actors.system(:crl_publisher)]
+
+    assert seed(ctx, []) =~ "create  Revocation list of '#{ctx.ca_name}'"
+    assert {:ok, %{sequence: sequence}} = AshPki.RevocationList.current_for_ca(ca.id, publisher)
+
+    assert seed(ctx, []) =~ "exists  Revocation list of '#{ctx.ca_name}'"
+    assert {:ok, %{sequence: ^sequence}} = AshPki.RevocationList.current_for_ca(ca.id, publisher)
+  end
+
   test "without a CA the tenant is created and the summary says devices cannot enroll", ctx do
     output = seed(ctx, [])
 
@@ -110,7 +121,7 @@ defmodule Mix.Tasks.Soot.SeedTest do
 
       assert device_id == device.id
 
-      assert {:ok, %{desired: %{"weather_enabled" => true}}} =
+      assert {:ok, %{desired: %{"identify" => false}}} =
                SootCore.DeviceShadow.for_device(device.id, seed_actor())
     end
   end

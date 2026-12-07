@@ -43,15 +43,32 @@ defmodule Mix.Tasks.Soot.Install.Docs do
     Each composed installer generates its own resources, domain and
     routes. This task adds:
 
-      * With `--example`, `<App>.Devices.DeviceShadow`, an example
-        MQTT shadow resource.
+      * With `--example`, the domain `<App>.Devices` with two MQTT
+        declarations: `<App>.Devices.DeviceShadow` (a shadow with
+        `identify`, `firmware_version`, `uptime_s`) and
+        `<App>.Devices.DeviceCommands` (a `ping` command). They match
+        the device `mix soot_device.install` generates.
+      * `<App>.Mqtt`: the backend's MQTT connection (`Soot.MQTT`),
+        started when `SOOT_MQTT_URL` is set. It stores what devices
+        report in `SootCore.DeviceShadow`, publishes desired state
+        changed with `SootCore.Shadows.put_desired/3` (registered under
+        `config :soot_core, :shadow_desired_subscribers`), serves
+        declared `action`s and sends `command`s
+        (`<App>.Mqtt.send_command/5`).
       * `<App>.DeviceListener`: an HTTPS listener (default port 4443)
         on the same endpoint that asks for a client certificate,
         started once `priv/pki/server_chain.pem` exists. The device
         endpoints (`/enroll`, `/ingest`, `/.well-known/soot/contract`)
         only answer there.
-      * `config/runtime.exs`: broker, ClickHouse and device-listener
-        settings read from the environment.
+      * `scope "/crl"` in the router (`AshPki.Plug.CRL`) and
+        `config :ash_pki, :crl_base_url`, so issued certificates name a
+        CRL distribution point that exists.
+      * `config/runtime.exs`, all read from the environment: the broker
+        address for the contract bundle (`config :soot_contracts,
+        :broker`), the CRL base URL, the `/broker/auth` secret outside
+        `:prod`, ClickHouse, and the two listeners above.
+      * One migration for everything the composed installers
+        generated, `install_soot`, instead of one per installer.
       * On the generated `User`: `:role`, `:tenant_id`, an
         admin-provisioning action, and public registration disabled.
 
@@ -66,7 +83,7 @@ defmodule Mix.Tasks.Soot.Install.Docs do
     * `--example` / `--no-example` — when set (default: ON), each
       child installer runs with `--example` so the generated project
       is populated with illustrative resources (outdoor temperature
-      stream, weather shadow). Pass `--no-example` for a clean
+      stream, device shadow, `ping` command). Pass `--no-example` for a clean
       skeleton. Only the Soot libraries' installers receive the flag.
     * `--auth-strategy <strategy>` — strategy passed through to
       `ash_authentication.install` so the generated `User` resource
@@ -140,9 +157,12 @@ if Code.ensure_loaded?(Igniter) do
       igniter
       |> include_existing_marker_files()
       |> compose_children(igniter.args.argv, options)
+      |> name_codegen()
       |> ensure_citext_extension()
-      |> generate_example_shadow(options)
-      |> patch_broker_runtime_config()
+      |> generate_example_mqtt_resources(options)
+      |> add_mqtt_runtime(options)
+      |> mount_crl()
+      |> patch_soot_runtime_config()
       |> patch_clickhouse_runtime_config()
       |> add_device_listener()
       |> patch_user_resource()
@@ -367,117 +387,366 @@ if Code.ensure_loaded?(Igniter) do
 
     defp child_marker_module(task), do: Map.get(@child_markers, task)
 
-    # When `--example` is set, generate the example device shadow
-    # resource in the operator's project. Demonstrates the three
-    # shadow patterns — boolean toggle, integer tunable, free-form
-    # label — that the device-side example consumes.
-    #
-    # `AshMqtt.Shadow` is an `Ash.Resource` extension; the shadow
-    # declaration lives on a resource that owns the shadow attributes.
-    defp generate_example_shadow(igniter, options) do
-      if options[:example] do
-        web_app = Igniter.Project.Application.app_name(igniter)
-        module = Igniter.Project.Module.module_name(igniter, "Devices.DeviceShadow")
-
-        {exists?, igniter} = Igniter.Project.Module.module_exists(igniter, module)
-
-        if exists? do
+    # Every composed installer that generates Postgres resources queues
+    # an `ash.codegen <name>` of its own (`ash_postgres.install` an
+    # `initialize`), to run once the install has been written. For one
+    # install that is one migration, named after this installer.
+    defp name_codegen(igniter) do
+      case Enum.split_with(igniter.tasks, &match?({"ash.codegen", _}, &1)) do
+        {[], _others} ->
           igniter
-        else
-          Igniter.Project.Module.create_module(
-            igniter,
-            module,
-            ~s'''
-            @moduledoc """
-            Per-device shadow resource demonstrating three shadow
-            patterns:
 
-              * `:weather_enabled` — boolean toggle (binary control)
-              * `:weather_interval_s` — integer tunable (numeric setting)
-              * `:label` — free-form string (operator-set metadata)
+        {_codegen, others} ->
+          Igniter.add_task(%{igniter | tasks: others}, "ash.codegen", ["install_soot"])
+      end
+    end
 
-            Generated by `mix soot.install --example`. Operators own
-            this file post-install; the framework does not re-touch it.
+    # With `--example`: the MQTT declarations that go with the device
+    # `mix soot_device.install` generates (a shadow with `identify`,
+    # `firmware_version` and `uptime_s`, and a `ping` command), in a
+    # domain of their own.
+    defp generate_example_mqtt_resources(igniter, options) do
+      if options[:example] do
+        app = Igniter.Project.Application.app_name(igniter)
+        domain = Igniter.Project.Module.module_name(igniter, "Devices")
+        shadow = Igniter.Project.Module.module_name(igniter, "Devices.DeviceShadow")
+        commands = Igniter.Project.Module.module_name(igniter, "Devices.DeviceCommands")
 
-            Declared under `SootCore.Domain` (the registered framework
-            domain) with `validate_domain_inclusion?: false` because
-            the resource is operator-owned, not part of `SootCore.Domain`'s
-            `resources` block. Move it under your own domain by
-            replacing the `domain:` option once you have one.
+        igniter
+        |> create_module_unless_exists(domain, """
+        @moduledoc \"\"\"
+        What devices and the backend say to each other over MQTT: the
+        resources with `mqtt` and `mqtt_shadow` sections. They hold no
+        rows; the declarations are what the broker ACL
+        (`mix soot.broker.gen_config`), the contract bundle
+        (`mix soot.contracts.build --mqtt ...`) and `#{inspect(Igniter.Project.Module.module_name(igniter, "Mqtt"))}`
+        are built from.
 
-            See `SootCore.DeviceShadow` for the durable backing store
-            (desired/reported maps, version, last_reported_at).
-            """
+        Generated by `mix soot.install --example`. This file is yours.
+        \"\"\"
 
-            use Ash.Resource,
-              otp_app: :#{web_app},
-              domain: SootCore.Domain,
-              validate_domain_inclusion?: false,
-              data_layer: Ash.DataLayer.Ets,
-              extensions: [AshMqtt.Shadow]
+        use Ash.Domain, otp_app: :#{app}
 
-            attributes do
-              uuid_primary_key :id
-
-              attribute :weather_enabled, :boolean,
-                default: true,
-                public?: true,
-                description: "If false, device pauses outdoor_temperature publishing."
-              attribute :weather_interval_s, :integer,
-                default: 60,
-                public?: true,
-                description: "Seconds between outdoor_temperature samples."
-              attribute :label, :string,
-                public?: true,
-                description: "Free-form operator-set label. Echoed in reported state."
-              attribute :firmware_version, :string, public?: true
-              attribute :uptime_s, :integer, public?: true
-            end
-
-            actions do
-              defaults [:read, :destroy, :create, :update]
-            end
-
-            mqtt_shadow do
-              base "tenants/:tenant_id/devices/:device_id/shadow"
-              as :device_shadow
-              qos 1
-              retain true
-              payload_format :json
-              acl :device_owned
-
-              desired_attributes [:weather_enabled, :weather_interval_s, :label]
-              reported_attributes [
-                :weather_enabled,
-                :weather_interval_s,
-                :label,
-                :firmware_version,
-                :uptime_s
-              ]
-            end
-            '''
-          )
+        resources do
+          resource #{inspect(shadow)}
+          resource #{inspect(commands)}
         end
+        """)
+        |> create_module_unless_exists(shadow, """
+        @moduledoc \"\"\"
+        The device shadow as it travels over MQTT.
+
+          * desired (set by the backend, applied by the device):
+            `identify`, a flag that makes the device show itself
+            (blink an LED, sound a buzzer);
+          * reported (sent by the device): `identify` as applied,
+            `firmware_version` and `uptime_s`.
+
+        The state itself is the device's `SootCore.DeviceShadow` row:
+        change the desired state with `SootCore.Shadows.put_desired/3`
+        and read what the device reported from the same row.
+
+        Generated by `mix soot.install --example`. This file is yours;
+        after changing it run `mix soot.broker.gen_config` and
+        `mix soot.contracts.build` again.
+        \"\"\"
+
+        use Ash.Resource,
+          otp_app: :#{app},
+          domain: #{inspect(domain)},
+          extensions: [AshMqtt.Shadow]
+
+        mqtt_shadow do
+          base "tenants/:tenant_id/devices/:device_id/shadow"
+          as :device_shadow
+          qos 1
+          retain true
+          payload_format :json
+          acl :device_owned
+
+          desired_attributes [:identify]
+          reported_attributes [:identify, :firmware_version, :uptime_s]
+        end
+
+        attributes do
+          uuid_primary_key :id
+        end
+        """)
+        |> create_module_unless_exists(commands, """
+        @moduledoc \"\"\"
+        Commands the backend sends to a device. A `command` is handled
+        by the device; an `action` would be a request the device sends
+        and the backend serves.
+
+            #{inspect(Igniter.Project.Module.module_name(igniter, "Mqtt"))}.send_command(#{inspect(commands)}, :ping, device)
+            #=> {:ok, "pong"}
+
+        Generated by `mix soot.install --example`. This file is yours;
+        after changing it run `mix soot.broker.gen_config` and
+        `mix soot.contracts.build` again.
+        \"\"\"
+
+        use Ash.Resource,
+          otp_app: :#{app},
+          domain: #{inspect(domain)},
+          extensions: [AshMqtt.Resource]
+
+        mqtt do
+          qos 1
+          payload_format :json
+
+          # Answered by the device with "pong".
+          command :ping,
+            topic: "tenants/:tenant_id/devices/:device_id/cmd/ping",
+            reply: true,
+            timeout: 5_000
+        end
+
+        attributes do
+          uuid_primary_key :id
+        end
+        """)
+        |> Igniter.Project.Config.configure(
+          "config.exs",
+          app,
+          [:ash_domains],
+          [domain],
+          updater: fn list -> Igniter.Code.List.append_new_to_list(list, domain) end
+        )
       else
         igniter
       end
     end
 
-    # Broker connection settings in `config/runtime.exs`, read from the
-    # environment so one release works in every environment. The
-    # defaults are the files `mix ash_pki.init --out priv/pki` writes
-    # and a broker with a TLS listener on localhost:8883.
-    defp patch_broker_runtime_config(igniter) do
-      igniter
-      |> set_runtime_env(:ash_mqtt, [:broker_url], "ssl://localhost:8883", "SOOT_BROKER_URL")
-      |> set_runtime_env(:ash_mqtt, [:ca_path], "priv/pki/trust_bundle.pem", "SOOT_BROKER_CA")
-      |> set_runtime_env(
-        :ash_mqtt,
-        [:cert_path],
-        "priv/pki/server_chain.pem",
-        "SOOT_BROKER_CERT"
+    defp create_module_unless_exists(igniter, module, body) do
+      {exists?, igniter} = Igniter.Project.Module.module_exists(igniter, module)
+      if exists?, do: igniter, else: Igniter.Project.Module.create_module(igniter, module, body)
+    end
+
+    # The backend's own MQTT side: `<App>.Mqtt` around `Soot.MQTT`
+    # (broker connection, shadow bridge, action listener, commands),
+    # its place in the supervision tree, and the hook that publishes a
+    # changed desired state.
+    defp add_mqtt_runtime(igniter, options) do
+      app = Igniter.Project.Application.app_name(igniter)
+      {igniter, endpoint} = endpoint_module(igniter)
+      mqtt = Igniter.Project.Module.module_name(igniter, "Mqtt")
+      {exists?, igniter} = Igniter.Project.Module.module_exists(igniter, mqtt)
+
+      resources =
+        if options[:example] do
+          [
+            Igniter.Project.Module.module_name(igniter, "Devices.DeviceShadow"),
+            Igniter.Project.Module.module_name(igniter, "Devices.DeviceCommands")
+          ]
+        else
+          []
+        end
+
+      if exists? do
+        igniter
+      else
+        igniter
+        |> Igniter.Project.Module.create_module(mqtt, """
+        @moduledoc \"\"\"
+        The backend's connection to the MQTT broker and what runs on it
+        (see `Soot.MQTT`):
+
+          * what devices report on their shadow topics is stored in
+            `SootCore.DeviceShadow`, and they are sent the delta to
+            their desired state;
+          * a desired state changed with `SootCore.Shadows.put_desired/3`
+            is published to the device (`desired_changed/1`, registered
+            under `config :soot_core, :shadow_desired_subscribers`);
+          * `action`s declared on the resources are served;
+          * `send_command/5` sends a declared `command` to a device.
+
+        The resources are listed in `config/config.exs`, the connection
+        in `config/runtime.exs`, both under `config :#{app}, #{inspect(mqtt)}`:
+        `SOOT_MQTT_URL` (`mqtt://host:1883` or `mqtts://host:8883`),
+        `SOOT_MQTT_USERNAME` (default `backend`), `SOOT_MQTT_PASSWORD`,
+        `SOOT_MQTT_CA` and `SOOT_MQTT_SHARE_GROUP`. The user has to be a
+        backend user of the broker (`mix soot.broker.gen_config
+        --backend-user`). On more than one node set the share group, to
+        the same value everywhere; on Mosquitto it must be a long random
+        secret.
+
+        Nothing is started without `SOOT_MQTT_URL`, and like the endpoint
+        it only runs when the endpoint serves (`mix phx.server`, or
+        `server: true`), not for every mix task that boots the
+        application. The application starts whether or not the broker
+        can be reached; the connection is retried in the background.
+
+        Generated by `mix soot.install`. You own this file.
+        \"\"\"
+
+        def child_spec(_opts) do
+          config = Application.get_env(:#{app}, __MODULE__, [])
+          config = if serving?(), do: config, else: Keyword.delete(config, :url)
+          Soot.MQTT.child_spec([name: __MODULE__] ++ config)
+        end
+
+        @doc \"\"\"
+        Send the declared command `command` of `resource` to a device
+        and, for a `reply: true` command, wait for its answer.
+
+        `device` is a device record (or a map with `:tenant_id` and
+        `:device_id`); `payload` is encoded in the command's payload
+        format. Returns `:ok` for a command without a reply,
+        `{:ok, reply}`, `{:error, :timeout}` when the device did not
+        answer in time, or `{:error, :disconnected}` without a broker
+        connection. See `Soot.MQTT.send_command/6`.
+
+            {:ok, device} = SootCore.device().get_by_serial(tenant_id, "DEMO-0001", actor: admin)
+            #{inspect(mqtt)}.send_command(#{inspect(List.last(resources) || MyApp.Devices.DeviceCommands)}, :ping, device)
+        \"\"\"
+        def send_command(resource, command, device, payload \\\\ nil, opts \\\\ []) do
+          Soot.MQTT.send_command(__MODULE__, resource, command, device, payload, opts)
+        end
+
+        @doc \"\"\"
+        Called by `soot_core` after the desired state of a device shadow
+        changed; publishes it on the device's `desired` topic.
+        \"\"\"
+        def desired_changed(event), do: Soot.MQTT.publish_desired(__MODULE__, event)
+
+        @doc "Whether the backend is connected to the broker right now."
+        def connected?, do: Soot.MQTT.connected?(__MODULE__)
+
+        # The same condition Phoenix uses to decide whether an endpoint
+        # starts its listeners.
+        defp serving? do
+          Application.get_env(:phoenix, :serve_endpoints, false) or
+            Keyword.get(Application.get_env(:#{app}, #{inspect(endpoint)}, []), :server, false)
+        end
+        """)
+        |> Igniter.Project.Application.add_new_child(mqtt, after: [endpoint])
+        |> Igniter.Project.Config.configure_new("config.exs", app, [mqtt, :resources], resources)
+        |> register_desired_subscriber(mqtt)
+        |> mqtt_runtime_config(app, mqtt)
+      end
+    end
+
+    # `config :soot_core, shadow_desired_subscribers: [{<App>.Mqtt, :desired_changed, []}]`,
+    # added to whatever the list already holds.
+    defp register_desired_subscriber(igniter, mqtt) do
+      subscriber = Sourceror.parse_string!("{#{inspect(mqtt)}, :desired_changed, []}")
+
+      Igniter.Project.Config.configure(
+        igniter,
+        "config.exs",
+        :soot_core,
+        [:shadow_desired_subscribers],
+        {:code, Sourceror.parse_string!("[{#{inspect(mqtt)}, :desired_changed, []}]")},
+        updater: fn list -> Igniter.Code.List.append_new_to_list(list, subscriber) end
       )
-      |> set_runtime_env(:ash_mqtt, [:key_path], "priv/pki/server_key.pem", "SOOT_BROKER_KEY")
+    end
+
+    defp mqtt_runtime_config(igniter, app, mqtt) do
+      append_runtime_code(igniter, "SOOT_MQTT_URL", """
+      # The backend's own MQTT connection (#{inspect(mqtt)}). Added by `mix soot.install`.
+      # Not started unless SOOT_MQTT_URL is set: mqtt://host:1883 or mqtts://host:8883.
+      if soot_mqtt_url = System.get_env("SOOT_MQTT_URL") do
+        config :#{app}, #{inspect(mqtt)},
+          url: soot_mqtt_url,
+          username: System.get_env("SOOT_MQTT_USERNAME", "backend"),
+          password: System.get_env("SOOT_MQTT_PASSWORD"),
+          # CA certificates the broker's certificate is checked against (mqtts)
+          cacertfile: System.get_env("SOOT_MQTT_CA"),
+          # shared-subscription group of the action listener; set it when
+          # running more than one node
+          share_group: System.get_env("SOOT_MQTT_SHARE_GROUP")
+      end
+      """)
+    end
+
+    # `forward "/crl", AshPki.Plug.CRL`: where relying parties (a broker,
+    # a proxy) fetch the revocation lists. CRLs are public, signed
+    # documents, so the scope has no pipeline.
+    defp mount_crl(igniter) do
+      {igniter, router} = Igniter.Libs.Phoenix.select_router(igniter)
+
+      cond do
+        is_nil(router) ->
+          igniter
+
+        router_mentions?(igniter, router, "AshPki.Plug.CRL") ->
+          igniter
+
+        true ->
+          Igniter.Libs.Phoenix.add_scope(
+            igniter,
+            "/crl",
+            """
+            # Certificate revocation lists, at the URL issued certificates
+            # name (`config :ash_pki, :crl_base_url`). Public by nature.
+            forward "/", AshPki.Plug.CRL
+            """,
+            router: router
+          )
+      end
+    end
+
+    defp router_mentions?(igniter, router, text) do
+      path = Igniter.Project.Module.proper_location(igniter, router)
+
+      case Rewrite.source(igniter.rewrite, path) do
+        {:ok, source} -> Rewrite.Source.get(source, :content) =~ text
+        _ -> false
+      end
+    end
+
+    # Settings in `config/runtime.exs` that tie the libraries together,
+    # read from the environment so one release works everywhere:
+    #
+    #   * `config :soot_contracts, :broker`: the broker address devices
+    #     are told in the contract bundle (`broker.json`);
+    #   * `config :ash_pki, :crl_base_url`: the public URL of the `/crl`
+    #     scope, written into every certificate issued from then on;
+    #   * `config :soot_core, :broker_auth_secret` outside `:prod`
+    #     (`soot_core.install` requires it in `:prod`).
+    defp patch_soot_runtime_config(igniter) do
+      append_runtime_code(igniter, "SOOT_BROKER_HOST", """
+      # Added by `mix soot.install`.
+      #
+      # The MQTT broker devices connect to. It goes into the contract bundle
+      # (broker.json) when `mix soot.contracts.build` runs; the broker's
+      # certificate has to carry this host name.
+      config :soot_contracts,
+        broker: [
+          host: System.get_env("SOOT_BROKER_HOST", "localhost"),
+          port: String.to_integer(System.get_env("SOOT_BROKER_PORT", "8883")),
+          tls: true
+        ]
+
+      # Public URL of the `/crl` scope in the router. Certificates issued
+      # from now on name `<this>/<ca id>.crl` as their CRL distribution point.
+      config :ash_pki,
+        crl_base_url:
+          System.get_env(
+            "SOOT_CRL_BASE_URL",
+            "http://localhost:\#{System.get_env("PORT", "4000")}/crl"
+          )
+
+      # Shared secret of POST /broker/auth, the endpoint an EMQX broker asks
+      # whether a client certificate belongs to the client id and username it
+      # claims (at least 32 bytes; required in :prod, see above).
+      if config_env() != :prod and System.get_env("SOOT_BROKER_AUTH_SECRET") do
+        config :soot_core, broker_auth_secret: System.get_env("SOOT_BROKER_AUTH_SECRET")
+      end
+      """)
+    end
+
+    # Appends `code` to config/runtime.exs unless the file already
+    # mentions `marker`.
+    defp append_runtime_code(igniter, marker, code) do
+      Igniter.update_elixir_file(igniter, "config/runtime.exs", fn zipper ->
+        if zipper |> Sourceror.Zipper.topmost_root() |> Macro.to_string() =~ marker do
+          {:ok, zipper}
+        else
+          {:ok, Igniter.Code.Common.add_code(zipper, code)}
+        end
+      end)
     end
 
     # ClickHouse connection settings in `config/runtime.exs`:
@@ -609,13 +878,7 @@ if Code.ensure_loaded?(Igniter) do
       end
       """
 
-      Igniter.update_elixir_file(igniter, "config/runtime.exs", fn zipper ->
-        if zipper |> Sourceror.Zipper.topmost_root() |> Macro.to_string() =~ "SOOT_DEVICE_PORT" do
-          {:ok, zipper}
-        else
-          {:ok, Igniter.Code.Common.add_code(zipper, code)}
-        end
-      end)
+      append_runtime_code(igniter, "SOOT_DEVICE_PORT", code)
     end
 
     defp endpoint_module(igniter) do
@@ -811,7 +1074,8 @@ if Code.ensure_loaded?(Igniter) do
           Example resources (--example, on by default):
 
             * lib/<app>/telemetry/outdoor_temperature.ex   sensor stream
-            * lib/<app>/devices/device_shadow.ex           MQTT shadow resource
+            * lib/<app>/devices/device_shadow.ex           MQTT shadow
+            * lib/<app>/devices/device_commands.ex         MQTT command `ping`
           """
         else
           ""
@@ -843,8 +1107,15 @@ if Code.ensure_loaded?(Igniter) do
       (`mix soot_telemetry.migrate`, `mix soot.contracts.build`,
       `mix soot.broker.gen_config`).
 
+      MQTT: the README has the broker setup (ACL, certificate check,
+      contract bundle). The backend connects once SOOT_MQTT_URL is set
+      (<App>.Mqtt).
+
       Also read from the environment in config/runtime.exs:
-        SOOT_BROKER_URL / _CA / _CERT / _KEY   MQTT broker connection
+        SOOT_MQTT_URL / _USERNAME / _PASSWORD / _CA / _SHARE_GROUP   the backend's broker connection
+        SOOT_BROKER_HOST / _PORT          broker address devices are told (contract bundle)
+        SOOT_BROKER_AUTH_SECRET           shared secret of POST /broker/auth
+        SOOT_CRL_BASE_URL                 public URL of /crl
         SOOT_CH_URL / _DATABASE / _USER / _PASSWORD   ClickHouse connection
       """)
     end

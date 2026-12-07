@@ -274,21 +274,44 @@ defmodule Mix.Tasks.Soot.InstallTest do
     end
   end
 
-  describe "broker runtime config" do
-    test "patches runtime.exs with :ash_mqtt connection config from env" do
+  describe "runtime config that ties the libraries together" do
+    setup do
       result =
         setup_project()
         |> Igniter.compose_task("soot.install", [])
 
-      diff = diff(result, only: "config/runtime.exs")
+      {:ok, result: result, diff: diff(result, only: "config/runtime.exs")}
+    end
 
-      assert diff =~ ":ash_mqtt"
-      assert diff =~ ~s|System.get_env("SOOT_BROKER_URL"|
-      assert diff =~ ~s|"ssl://localhost:8883"|
-      assert diff =~ ~s|System.get_env("SOOT_BROKER_CA"|
-      assert diff =~ ~s|"priv/pki/trust_bundle.pem"|
-      assert diff =~ ~s|System.get_env("SOOT_BROKER_CERT"|
-      assert diff =~ ~s|System.get_env("SOOT_BROKER_KEY"|
+    test "the broker address devices are told goes into the contract bundle", %{diff: diff} do
+      assert diff =~ "config :soot_contracts,"
+      assert diff =~ ~s|host: System.get_env("SOOT_BROKER_HOST", "localhost")|
+      assert diff =~ ~s|port: String.to_integer(System.get_env("SOOT_BROKER_PORT", "8883"))|
+      assert diff =~ "tls: true"
+    end
+
+    test "issued certificates get a CRL distribution point", %{diff: diff} do
+      assert diff =~ "config :ash_pki,"
+      assert diff =~ "crl_base_url:"
+      assert diff =~ ~s|"SOOT_CRL_BASE_URL"|
+    end
+
+    test "the /broker/auth secret is read from the environment outside :prod", %{diff: diff} do
+      assert diff =~ ~s|config_env() != :prod and System.get_env("SOOT_BROKER_AUTH_SECRET")|
+      assert diff =~ "config :soot_core, broker_auth_secret:"
+    end
+
+    test "the backend's MQTT connection is configured only when SOOT_MQTT_URL is set", ctx do
+      assert ctx.diff =~ ~s|if soot_mqtt_url = System.get_env("SOOT_MQTT_URL") do|
+      assert ctx.diff =~ "config :test, Test.Mqtt,"
+      assert ctx.diff =~ ~s|username: System.get_env("SOOT_MQTT_USERNAME", "backend")|
+      assert ctx.diff =~ ~s|password: System.get_env("SOOT_MQTT_PASSWORD")|
+      assert ctx.diff =~ ~s|share_group: System.get_env("SOOT_MQTT_SHARE_GROUP")|
+    end
+
+    test "no longer writes connection settings nothing reads", %{diff: diff} do
+      refute diff =~ ":ash_mqtt"
+      refute diff =~ "SOOT_BROKER_URL"
     end
 
     test "is idempotent on runtime.exs" do
@@ -297,6 +320,104 @@ defmodule Mix.Tasks.Soot.InstallTest do
       |> apply_igniter!()
       |> Igniter.compose_task("soot.install", [])
       |> assert_unchanged("config/runtime.exs")
+    end
+  end
+
+  describe "CRL endpoint" do
+    test "is mounted in a scope of its own, without a pipeline" do
+      result =
+        setup_project()
+        |> Igniter.compose_task("soot.install", [])
+
+      router = diff(result, only: "lib/test_web/router.ex")
+      assert router =~ ~s|scope "/crl" do|
+      assert router =~ ~r|forward\(?\s*"/", AshPki.Plug.CRL|
+    end
+
+    test "is mounted once" do
+      setup_project()
+      |> Igniter.compose_task("soot.install", [])
+      |> apply_igniter!()
+      |> Igniter.compose_task("soot.install", [])
+      |> assert_unchanged("lib/test_web/router.ex")
+    end
+  end
+
+  describe "MQTT runtime" do
+    setup do
+      result =
+        setup_project()
+        |> Igniter.compose_task("soot.install", [])
+
+      {:ok, result: result}
+    end
+
+    test "generates <App>.Mqtt around Soot.MQTT and starts it after the endpoint", ctx do
+      assert_creates(ctx.result, "lib/test/mqtt.ex")
+      mqtt = diff(ctx.result, only: "lib/test/mqtt.ex")
+
+      assert mqtt =~ "Soot.MQTT.child_spec([name: __MODULE__] ++ config)"
+      assert mqtt =~ "def send_command(resource, command, device, payload \\\\ nil, opts \\\\ [])"
+
+      assert mqtt =~
+               "def desired_changed(event), do: Soot.MQTT.publish_desired(__MODULE__, event)"
+
+      # Only connects when the endpoint serves, not for every mix task.
+      assert mqtt =~ "Application.get_env(:phoenix, :serve_endpoints, false)"
+
+      assert diff(ctx.result, only: "lib/test/application.ex") =~ "Test.Mqtt"
+    end
+
+    test "lists the example resources and registers the desired-state hook", ctx do
+      config = diff(ctx.result, only: "config/config.exs")
+
+      assert config =~ "config :test, Test.Mqtt,"
+      assert config =~ "resources: [Test.Devices.DeviceShadow, Test.Devices.DeviceCommands]"
+      assert config =~ "shadow_desired_subscribers: [{Test.Mqtt, :desired_changed, []}]"
+    end
+
+    test "keeps subscribers the project already registered" do
+      config = """
+      import Config
+
+      config :soot_core, shadow_desired_subscribers: [{Test.Audit, :desired_changed, []}]
+      """
+
+      result =
+        test_project(
+          files: %{
+            "lib/test_web/endpoint.ex" => @endpoint,
+            "lib/test_web/router.ex" => @router,
+            "config/config.exs" => config
+          }
+        )
+        |> Igniter.compose_task("soot.install", [])
+
+      config = diff(result, only: "config/config.exs")
+      assert config =~ ~r/\+ \|\s+\{Test.Audit, :desired_changed, \[\]\},/
+      assert config =~ ~r/\+ \|\s+\{Test.Mqtt, :desired_changed, \[\]\}/
+    end
+
+    test "is added once" do
+      result =
+        setup_project()
+        |> Igniter.compose_task("soot.install", [])
+        |> apply_igniter!()
+        |> Igniter.compose_task("soot.install", [])
+
+      refute diff(result) =~ "mqtt.ex"
+      assert_unchanged(result, "config/config.exs")
+    end
+  end
+
+  describe "migrations" do
+    test "one codegen for the whole install, named after this installer" do
+      result =
+        setup_project()
+        |> Igniter.compose_task("soot.install", [])
+
+      assert [{"ash.codegen", ["install_soot"]}] =
+               Enum.filter(result.tasks, &match?({"ash.codegen", _}, &1))
     end
   end
 
@@ -613,27 +734,51 @@ defmodule Mix.Tasks.Soot.InstallTest do
   end
 
   describe "--example default" do
-    test "generates the example DeviceShadow resource by default" do
-      result =
-        test_project(files: %{})
-        |> Igniter.compose_task("soot.install", [])
+    setup do
+      {:ok, result: Igniter.compose_task(test_project(files: %{}), "soot.install", [])}
+    end
 
+    test "generates the shadow the generated device reports to", %{result: result} do
       assert_creates(result, "lib/test/devices/device_shadow.ex")
 
       diff = diff(result, only: "lib/test/devices/device_shadow.ex")
-      assert diff =~ "use Ash.Resource"
-      assert diff =~ "AshMqtt.Shadow"
-      assert diff =~ ":weather_enabled"
-      assert diff =~ ":weather_interval_s"
-      assert diff =~ ":label"
+      assert diff =~ "extensions: [AshMqtt.Shadow]"
+      assert diff =~ "domain: Test.Devices"
+      assert diff =~ ~s|base "tenants/:tenant_id/devices/:device_id/shadow"|
+      assert diff =~ "desired_attributes [:identify]"
+      assert diff =~ "reported_attributes [:identify, :firmware_version, :uptime_s]"
     end
 
-    test "does not generate DeviceShadow when --no-example is passed" do
+    test "generates the ping command as a command, not an action", %{result: result} do
+      assert_creates(result, "lib/test/devices/device_commands.ex")
+
+      diff = diff(result, only: "lib/test/devices/device_commands.ex")
+      assert diff =~ "extensions: [AshMqtt.Resource]"
+      assert diff =~ "command :ping,"
+      assert diff =~ ~s|topic: "tenants/:tenant_id/devices/:device_id/cmd/ping"|
+      assert diff =~ "reply: true"
+      refute diff =~ ~r/^\s*\d+\s*\|\s*action /m
+    end
+
+    test "puts both into a registered domain of the application", %{result: result} do
+      assert_creates(result, "lib/test/devices.ex")
+
+      domain = diff(result, only: "lib/test/devices.ex")
+      assert domain =~ "resource Test.Devices.DeviceShadow"
+      assert domain =~ "resource Test.Devices.DeviceCommands"
+
+      assert diff(result, only: "config/config.exs") =~ "Test.Devices"
+    end
+
+    test "generates none of it when --no-example is passed" do
       result =
         test_project(files: %{})
         |> Igniter.compose_task("soot.install", ["--no-example"])
 
       refute_creates(result, "lib/test/devices/device_shadow.ex")
+      refute_creates(result, "lib/test/devices/device_commands.ex")
+      refute_creates(result, "lib/test/devices.ex")
+      assert diff(result, only: "config/config.exs") =~ "config :test, Test.Mqtt, resources: []"
     end
   end
 end
