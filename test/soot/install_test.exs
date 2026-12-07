@@ -561,7 +561,22 @@ defmodule Mix.Tasks.Soot.InstallTest do
   end
 
   describe "device listener" do
-    test "runtime.exs gets an HTTPS listener that asks for a client certificate" do
+    test "generates <App>.DeviceListener and starts it after the endpoint" do
+      result =
+        setup_project()
+        |> Igniter.compose_task("soot.install", [])
+
+      assert_creates(result, "lib/test/device_listener.ex")
+      listener = diff(result, only: "lib/test/device_listener.ex")
+
+      assert listener =~ "plug: TestWeb.Endpoint, scheme: :https"
+      assert listener =~ "Bandit.child_spec()"
+      assert listener =~ "Application.get_env(:test, __MODULE__)"
+
+      assert diff(result, only: "lib/test/application.ex") =~ "Test.DeviceListener"
+    end
+
+    test "runtime.exs configures it to ask for a client certificate, once the PKI exists" do
       result =
         setup_project()
         |> Igniter.compose_task("soot.install", [])
@@ -569,10 +584,18 @@ defmodule Mix.Tasks.Soot.InstallTest do
       diff = diff(result, only: "config/runtime.exs")
 
       assert diff =~ ~s|System.get_env("SOOT_DEVICE_PORT", "4443")|
-      assert diff =~ "config :test, TestWeb.Endpoint"
+      assert diff =~ "config :test, Test.DeviceListener"
       assert diff =~ "verify: :verify_peer"
       assert diff =~ "fail_if_no_peer_cert: false"
       assert diff =~ "File.exists?(soot_tls_cert)"
+    end
+
+    test "does not touch the endpoint's own configuration" do
+      result =
+        setup_project()
+        |> Igniter.compose_task("soot.install", [])
+
+      refute diff(result, only: "config/runtime.exs") =~ "TestWeb.Endpoint"
     end
 
     test "is added once" do
@@ -583,6 +606,7 @@ defmodule Mix.Tasks.Soot.InstallTest do
         |> Igniter.compose_task("soot.install", [])
 
       refute diff(result, only: "config/runtime.exs") =~ "SOOT_DEVICE_PORT"
+      refute diff(result) =~ "device_listener.ex"
     end
   end
 

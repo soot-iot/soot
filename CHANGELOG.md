@@ -15,10 +15,11 @@ soot.install`).
 ### Added
 - `mix soot.install`, the composing igniter installer. On top of the
   per-library installers it generates an example MQTT shadow resource
-  (`--example`, default on), writes broker and ClickHouse settings and
-  an HTTPS listener that asks for a client certificate into
-  `config/runtime.exs` (devices reach `/enroll`, `/ingest` and
-  `/.well-known/soot/contract` there, default port 4443), and turns
+  (`--example`, default on), generates `<App>.DeviceListener`, an HTTPS
+  listener that asks for a client certificate (devices reach `/enroll`,
+  `/ingest` and `/.well-known/soot/contract` there, default port 4443),
+  writes broker, ClickHouse and listener settings into
+  `config/runtime.exs`, and turns
   the generated `User` into an admin-only actor (`:role`, `:tenant_id`,
   `:register_admin`, registration disabled).
 - `mix soot.seed`: default tenant (linked to its issuing CA) and admin
