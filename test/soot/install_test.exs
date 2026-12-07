@@ -419,6 +419,21 @@ defmodule Mix.Tasks.Soot.InstallTest do
       assert [{"ash.codegen", ["install_soot"]}] =
                Enum.filter(result.tasks, &match?({"ash.codegen", _}, &1))
     end
+
+    test "a name no existing migration carries" do
+      result =
+        test_project(
+          files: %{
+            "lib/test_web/endpoint.ex" => @endpoint,
+            "lib/test_web/router.ex" => @router,
+            "priv/repo/migrations/20260101000000_install_soot.exs" => "# earlier install\n"
+          }
+        )
+        |> Igniter.compose_task("soot.install", [])
+
+      assert [{"ash.codegen", ["install_soot_2"]}] =
+               Enum.filter(result.tasks, &match?({"ash.codegen", _}, &1))
+    end
   end
 
   describe "clickhouse runtime config" do

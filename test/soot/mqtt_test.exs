@@ -5,7 +5,7 @@ defmodule Soot.MQTTTest do
 
   alias AshMqtt.Runtime.Message
   alias AshMqtt.Runtime.Transport.Test, as: Transport
-  alias Soot.Test.Fixtures.{Commands, Shadow}
+  alias Soot.Test.Fixtures.{Actions, Commands, Shadow}
 
   @moduletag capture_log: true
 
@@ -217,6 +217,61 @@ defmodule Soot.MQTTTest do
     end
   end
 
+  describe "resources that declare actions" do
+    defp start_with_actions(ctx, extra) do
+      start_supervised!(
+        {Soot.MQTT,
+         [
+           name: ctx.name,
+           resources: [Shadow, Commands, Actions],
+           transport: Transport,
+           transport_opts: [notify: self()]
+         ] ++ extra}
+      )
+
+      assert_receive {:test_transport_connected, transport}, 1_000
+      await(fn -> MapSet.size(Transport.subscriptions(transport)) == 3 end)
+      transport
+    end
+
+    test "are served, and the answer goes to the request's reply topic", ctx do
+      transport = start_with_actions(ctx, [])
+      topic = ctx.base <> "/actions/echo"
+
+      assert "tenants/+/devices/+/actions/echo" in Transport.subscriptions(transport)
+
+      Transport.deliver(
+        transport,
+        Message.new(topic, ~s({"text":"hello","device_id":"spoofed"}),
+          response_topic: topic <> "/reply/1",
+          correlation_data: "c1"
+        )
+      )
+
+      await(fn -> published(transport, topic <> "/reply/1") != [] end)
+      [reply] = published(transport, topic <> "/reply/1")
+      assert reply.correlation_data == "c1"
+
+      # The device id comes from the topic the broker vouches for, not
+      # from the payload.
+      assert %{"ok" => true, "result" => %{"text" => "hello", "device_id" => device_id}} =
+               json(reply)
+
+      assert device_id == ctx.device.id
+    end
+
+    test "share the action subscription under the configured group, never the shadow's", ctx do
+      transport = start_with_actions(ctx, share_group: "a-long-random-secret")
+
+      assert Transport.subscriptions(transport) ==
+               MapSet.new([
+                 "$share/a-long-random-secret/tenants/+/devices/+/actions/echo",
+                 "tenants/+/devices/+/shadow/reported",
+                 "tenants/+/devices/+/shadow/get"
+               ])
+    end
+  end
+
   test "starts without a broker and connects once there is one", ctx do
     test = self()
     {:ok, reachable} = Agent.start_link(fn -> false end)
@@ -246,6 +301,32 @@ defmodule Soot.MQTTTest do
     assert_receive {:test_transport_connected, _transport}, 1_000
     await(fn -> Soot.MQTT.connected?(ctx.name) end)
     assert Soot.MQTT.send_command(ctx.name, Commands, :reboot, ctx.device) == :ok
+  end
+
+  test "starts the client and listeners again when one of them dies", ctx do
+    _transport = start(ctx)
+    client = Soot.MQTT.client(ctx.name)
+    assert is_pid(client)
+
+    Process.exit(client, :kill)
+
+    assert_receive {:test_transport_connected, transport}, 1_000
+    await(fn -> MapSet.size(Transport.subscriptions(transport)) == 2 end)
+    assert Soot.MQTT.client(ctx.name) != client
+    assert Soot.MQTT.connected?(ctx.name)
+    assert Soot.MQTT.send_command(ctx.name, Commands, :reboot, ctx.device) == :ok
+  end
+
+  test "stops what it started", ctx do
+    _transport = start(ctx)
+    client = Soot.MQTT.client(ctx.name)
+    ref = Process.monitor(client)
+
+    stop_supervised!(ctx.name)
+
+    assert_receive {:DOWN, ^ref, :process, ^client, _}, 1_000
+    assert Soot.MQTT.client(ctx.name) == nil
+    refute Soot.MQTT.connected?(ctx.name)
   end
 
   describe "transport_opts/1" do

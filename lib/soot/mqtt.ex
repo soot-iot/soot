@@ -79,8 +79,7 @@ defmodule Soot.MQTT do
   def child_spec(opts) do
     %{
       id: Keyword.fetch!(opts, :name),
-      start: {__MODULE__, :start_link, [opts]},
-      type: :supervisor
+      start: {__MODULE__, :start_link, [opts]}
     }
   end
 
@@ -98,14 +97,21 @@ defmodule Soot.MQTT do
 
   defp configured?(opts), do: opts[:url] not in [nil, ""] or opts[:transport] != nil
 
-  @doc "The registered name of the `AshMqtt.Runtime.Client` of `name`."
-  @spec client(name()) :: atom()
-  def client(name), do: Module.concat(name, Client)
+  @doc """
+  The `AshMqtt.Runtime.Client` of `name`, for use with `AshMqtt.Runtime`
+  directly; `nil` while there is none (not configured, or between
+  attempts to reach the broker).
+  """
+  @spec client(name()) :: pid() | nil
+  def client(name), do: runtime(name).client
 
   @doc "Whether the backend is connected to the broker right now."
   @spec connected?(name()) :: boolean()
   def connected?(name) do
-    Client.connected?(client(name))
+    case client(name) do
+      nil -> false
+      client -> Client.connected?(client)
+    end
   catch
     :exit, _ -> false
   end
@@ -126,8 +132,9 @@ defmodule Soot.MQTT do
   @spec send_command(name(), module(), atom(), map(), term(), keyword()) ::
           :ok | {:ok, term()} | {:error, term()}
   def send_command(name, resource, command, device, payload \\ nil, opts \\ []) do
-    with {:ok, vars} <- vars(device) do
-      Runtime.send_command(client(name), resource, command, vars, payload, opts)
+    with {:ok, vars} <- vars(device),
+         {:ok, client} <- fetch_client(name) do
+      Runtime.send_command(client, resource, command, vars, payload, opts)
     end
   catch
     :exit, {:timeout, _} -> {:error, :timeout}
@@ -151,19 +158,22 @@ defmodule Soot.MQTT do
   def publish_desired(name, %{tenant_id: tenant_id, device_id: device_id, desired: desired}) do
     vars = %{tenant_id: tenant_id, device_id: device_id}
 
-    case shadow_resources(name) do
-      [] -> {:error, :disconnected}
-      resources -> publish_desired(name, resources, vars, device_id, desired || %{})
+    case runtime(name) do
+      %{client: client, shadows: resources} when is_pid(client) ->
+        publish_desired(name, client, resources, vars, device_id, desired || %{})
+
+      _ ->
+        {:error, :disconnected}
     end
   catch
     :exit, _ -> {:error, :disconnected}
   end
 
-  defp publish_desired(name, resources, vars, device_id, desired) do
+  defp publish_desired(name, client, resources, vars, device_id, desired) do
     Enum.reduce(resources, :ok, fn resource, result ->
       document = restrict(desired, resource)
 
-      case ShadowListener.publish_desired(client(name), resource, vars, document) do
+      case ShadowListener.publish_desired(client, resource, vars, document) do
         :ok ->
           result
 
@@ -178,9 +188,17 @@ defmodule Soot.MQTT do
     end)
   end
 
-  # Read without asking the process: it is busy while a connection
-  # attempt is under way, and absent in a mix task.
-  defp shadow_resources(name), do: :persistent_term.get({__MODULE__, name}, [])
+  # What is running under `name`: the client's pid and the shadow
+  # resources. Read without asking the process, which is busy while a
+  # connection attempt is under way and absent in a mix task.
+  defp runtime(name), do: :persistent_term.get({__MODULE__, name}, %{client: nil, shadows: []})
+
+  defp fetch_client(name) do
+    case client(name) do
+      nil -> {:error, :disconnected}
+      client -> {:ok, client}
+    end
+  end
 
   defp restrict(desired, resource) do
     desired = Map.new(desired, fn {key, value} -> {to_string(key), value} end)
@@ -256,24 +274,29 @@ defmodule Soot.MQTT do
   defp random_hex(bytes), do: bytes |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
 
   # ─── process ──────────────────────────────────────────────────────────
+  #
+  # This process is the supervisor of the client and the two listeners.
+  # They are started in order (the listeners need the client) and
+  # linked; when any of them stops, the others are stopped and the set
+  # is started again after the delay. A plain Supervisor would give up
+  # on a broker that stays away, and take the application with it.
 
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
-    name = Keyword.fetch!(opts, :name)
     resources = Keyword.get(opts, :resources, [])
 
     state = %{
-      name: name,
+      name: Keyword.fetch!(opts, :name),
       opts: opts,
       shadows: Enum.filter(resources, &BrokerConfig.uses_shadow_extension?/1),
       actions: Enum.filter(resources, &(BrokerConfig.actions(&1) != [])),
       retry_ms: Keyword.get(opts, :retry_ms, @default_retry_ms),
-      supervisor: nil,
+      pids: [],
       waiting?: false
     }
 
-    :persistent_term.put({__MODULE__, name}, state.shadows)
+    publish_runtime(state, nil)
     {:ok, state, {:continue, :connect}}
   end
 
@@ -281,16 +304,23 @@ defmodule Soot.MQTT do
   def handle_continue(:connect, state), do: {:noreply, connect(state)}
 
   @impl true
-  def handle_info(:connect, %{supervisor: nil} = state), do: {:noreply, connect(state)}
+  def handle_info(:connect, %{pids: []} = state), do: {:noreply, connect(state)}
 
-  def handle_info({:EXIT, pid, reason}, %{supervisor: pid} = state) do
-    Logger.warning(
-      "#{inspect(state.name)}: MQTT runtime stopped (#{inspect(reason)}); " <>
-        "starting it again in #{state.retry_ms} ms"
-    )
+  def handle_info({:EXIT, pid, reason}, %{pids: pids} = state) do
+    if pid in pids do
+      Logger.warning(
+        "#{inspect(state.name)}: MQTT runtime stopped (#{inspect(reason)}); " <>
+          "starting it again in #{state.retry_ms} ms"
+      )
 
-    Process.send_after(self(), :connect, state.retry_ms)
-    {:noreply, %{state | supervisor: nil}}
+      publish_runtime(state, nil)
+      stop(List.delete(pids, pid))
+      Process.send_after(self(), :connect, state.retry_ms)
+      {:noreply, %{state | pids: []}}
+    else
+      # A process this one stopped, or one that failed to start.
+      {:noreply, state}
+    end
   end
 
   def handle_info(_other, state), do: {:noreply, state}
@@ -298,43 +328,39 @@ defmodule Soot.MQTT do
   @impl true
   def terminate(_reason, state) do
     :persistent_term.erase({__MODULE__, state.name})
-    if is_pid(state.supervisor), do: Supervisor.stop(state.supervisor, :shutdown)
-    :ok
-  catch
-    :exit, _ -> :ok
+    stop(state.pids)
   end
 
+  defp publish_runtime(state, client),
+    do: :persistent_term.put({__MODULE__, state.name}, %{client: client, shadows: state.shadows})
+
   defp connect(state) do
-    # Any failed child takes the others with it; this process starts
-    # the whole set again after the delay.
-    case Supervisor.start_link(children(state), strategy: :one_for_all, max_restarts: 0) do
-      {:ok, pid} ->
+    case start(state) do
+      {:ok, [client | _] = pids} ->
+        publish_runtime(state, client)
         Logger.info("#{inspect(state.name)}: connected to the MQTT broker")
-        %{state | supervisor: pid, waiting?: false}
+        %{state | pids: pids, waiting?: false}
 
       {:error, reason} ->
         # Said once per outage, not once per attempt.
         if !state.waiting? do
           Logger.warning(
-            "#{inspect(state.name)}: no MQTT broker connection (#{inspect(brief(reason))}); " <>
+            "#{inspect(state.name)}: no MQTT broker connection (#{inspect(reason)}); " <>
               "retrying every #{state.retry_ms} ms"
           )
         end
 
         Process.send_after(self(), :connect, state.retry_ms)
-        %{state | supervisor: nil, waiting?: true}
+        %{state | pids: [], waiting?: true}
     end
   end
 
-  defp brief({:shutdown, {:failed_to_start_child, child, reason}}), do: {child, reason}
-  defp brief(reason), do: reason
-
-  defp children(state) do
+  # Client first, then what runs on it. On a failure what was started
+  # is stopped again.
+  defp start(state) do
     opts = state.opts
-    client = client(state.name)
 
     client_opts = [
-      name: client,
       transport: Keyword.get(opts, :transport, Runtime.Transport.EMQTT),
       transport_opts: Keyword.get_lazy(opts, :transport_opts, fn -> transport_opts(opts) end)
     ]
@@ -345,30 +371,39 @@ defmodule Soot.MQTT do
         _ -> false
       end
 
-    [Supervisor.child_spec({Client, client_opts}, id: :client)] ++
-      listener(state.actions, client, share_group) ++
-      shadow_listener(state.shadows, client, Keyword.get(opts, :store, Soot.ShadowStore))
+    store = Keyword.get(opts, :store, Soot.ShadowStore)
+
+    with {:ok, client} <- Client.start_link(client_opts) do
+      [
+        {state.actions, Listener, [client: client, share_group: share_group]},
+        {state.shadows, ShadowListener, [client: client, store: store]}
+      ]
+      |> Enum.reject(fn {resources, _module, _opts} -> resources == [] end)
+      |> Enum.reduce_while({:ok, [client]}, &start_listener/2)
+    end
   end
 
-  defp listener([], _client, _share_group), do: []
+  defp start_listener({resources, module, opts}, {:ok, pids}) do
+    case module.start_link([resources: resources] ++ opts) do
+      {:ok, pid} ->
+        {:cont, {:ok, pids ++ [pid]}}
 
-  defp listener(resources, client, share_group) do
-    [
-      Supervisor.child_spec(
-        {Listener, resources: resources, client: client, share_group: share_group},
-        id: :actions
-      )
-    ]
+      {:error, reason} ->
+        stop(pids)
+        {:halt, {:error, {module, reason}}}
+    end
   end
 
-  defp shadow_listener([], _client, _store), do: []
-
-  defp shadow_listener(resources, client, store) do
-    [
-      Supervisor.child_spec(
-        {ShadowListener, resources: resources, client: client, store: store},
-        id: :shadows
-      )
-    ]
+  # Listeners before the client they use.
+  defp stop(pids) do
+    pids
+    |> Enum.reverse()
+    |> Enum.each(fn pid ->
+      try do
+        GenServer.stop(pid, :shutdown, 5_000)
+      catch
+        :exit, _ -> :ok
+      end
+    end)
   end
 end

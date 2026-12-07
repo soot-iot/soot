@@ -390,15 +390,51 @@ if Code.ensure_loaded?(Igniter) do
     # Every composed installer that generates Postgres resources queues
     # an `ash.codegen <name>` of its own (`ash_postgres.install` an
     # `initialize`), to run once the install has been written. For one
-    # install that is one migration, named after this installer.
+    # install that is one migration, named after this installer:
+    # `install_soot`, or `install_soot_2`, ... when the project already
+    # has a migration of that name (Ecto refuses two with one name),
+    # which is the case when a re-run generates something again.
+    @codegen_name "install_soot"
+
     defp name_codegen(igniter) do
       case Enum.split_with(igniter.tasks, &match?({"ash.codegen", _}, &1)) do
         {[], _others} ->
           igniter
 
         {_codegen, others} ->
-          Igniter.add_task(%{igniter | tasks: others}, "ash.codegen", ["install_soot"])
+          Igniter.add_task(%{igniter | tasks: others}, "ash.codegen", [
+            unique_codegen_name(igniter)
+          ])
       end
+    end
+
+    defp unique_codegen_name(igniter) do
+      taken = migration_names(igniter)
+
+      1
+      |> Stream.iterate(&(&1 + 1))
+      |> Stream.map(fn
+        1 -> @codegen_name
+        n -> "#{@codegen_name}_#{n}"
+      end)
+      |> Enum.find(&(&1 not in taken))
+    end
+
+    # Names of the migrations the project has, on disk or written in
+    # this run: `priv/<repo>/migrations/<timestamp>_<name>.exs`.
+    defp migration_names(igniter) do
+      # Under Igniter's test mode the project is a map of files.
+      on_disk =
+        if igniter.assigns[:test_mode?],
+          do: Map.keys(igniter.assigns[:test_files] || %{}),
+          else: Path.wildcard("priv/*/migrations/*.exs")
+
+      in_run = igniter.rewrite |> Rewrite.sources() |> Enum.map(&Rewrite.Source.get(&1, :path))
+
+      for path <- on_disk ++ in_run,
+          [_, name] <- [Regex.run(~r{(?:^|/)priv/[^/]+/migrations/\d+_(.+)\.exs$}, path)],
+          into: MapSet.new(),
+          do: name
     end
 
     # With `--example`: the MQTT declarations that go with the device

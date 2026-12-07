@@ -6,6 +6,7 @@ defmodule Soot.Test.Fixtures.Domain do
     resource Soot.Test.Fixtures.Device
     resource Soot.Test.Fixtures.Shadow
     resource Soot.Test.Fixtures.Commands
+    resource Soot.Test.Fixtures.Actions
   end
 end
 
@@ -74,6 +75,40 @@ defmodule Soot.Test.Fixtures.Commands do
     command :reboot,
       topic: "tenants/:tenant_id/devices/:device_id/cmd/reboot",
       payload_format: :empty
+  end
+
+  attributes do
+    uuid_primary_key :id
+  end
+end
+
+# A request a device sends and the backend serves.
+defmodule Soot.Test.Fixtures.Actions do
+  @moduledoc false
+
+  use Ash.Resource,
+    domain: Soot.Test.Fixtures.Domain,
+    extensions: [AshMqtt.Resource]
+
+  mqtt do
+    qos 1
+    payload_format :json
+
+    action :echo,
+      topic: "tenants/:tenant_id/devices/:device_id/actions/echo",
+      reply: true,
+      timeout: 1_000
+  end
+
+  actions do
+    action :echo, :map do
+      argument :device_id, :string, allow_nil?: false
+      argument :text, :string, allow_nil?: false
+
+      run fn input, _context ->
+        {:ok, %{device_id: input.arguments.device_id, text: input.arguments.text}}
+      end
+    end
   end
 
   attributes do

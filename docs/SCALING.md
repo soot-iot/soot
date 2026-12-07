@@ -24,8 +24,8 @@ before you hit this".
                    │ MQTT       │ HTTPS ingest    │ TLS
                    ▼            ▼                 ▼
            ┌──────────────┐ ┌──────────┐  ┌──────────────┐
-           │   Broker     │ │ ClickHouse│  │ Postgres /   │
-           │ (Mosq/EMQX)  │ │ (OLAP)    │  │ ETS / SQLite │
+           │   Broker     │ │ ClickHouse│  │ Postgres     │
+           │ (Mosq/EMQX)  │ │ (OLAP)    │  │ (OLTP)       │
            └──────────────┘ └──────────┘  └──────────────┘
                    ▲
                    │ mTLS
@@ -39,9 +39,11 @@ before you hit this".
 
 ### Single-node ceiling
 
-* **Sustained ingest:** ~5–10k batches/sec per app node, depending on
-  Arrow batch size. The `SootTelemetry.Plug.Ingest` happy path is well under 1ms;
-  `IngestSession` ETS updates are the dominant cost.
+* **Sustained ingest:** the order of thousands of batches/sec per app
+  node, depending on Arrow batch size. Each batch is decoded and
+  validated in the app and costs two Postgres updates on its
+  `IngestSession` row (claim, commit) and one ClickHouse insert; those
+  round trips, not the plug itself, set the ceiling.
 * **Concurrent device connections:** ~50k MQTT + ingest sessions per
   node before file-descriptor and scheduler-saturation issues
   dominate.
@@ -89,10 +91,15 @@ sustained run-queue length above the number of cores.
 
 ### How
 
-* **EMQX cluster.** The framework's `BrokerConfig.EMQX` already
-  produces REST-API-shaped JSON; push to one node and EMQX replicates
-  the rules to peers. ACLs scoped to `${username}` / `${clientid}`
-  cluster-shard cleanly.
+* **EMQX cluster.** `mix soot.broker.push_emqx` and
+  `mix ash_mqtt.push.emqx_auth` push the rules and the authenticator
+  to one node over the REST API and EMQX distributes them to its
+  peers. Every connection costs one request to the backend's
+  `/broker/auth`.
+* **More than one backend node.** Each node runs its own MQTT
+  connection (`<App>.Mqtt`). Set `SOOT_MQTT_SHARE_GROUP` so an action
+  request is served by one of them; every node stores every shadow
+  report (the last one wins on all of them).
 * **Don't cluster Mosquitto.** Mosquitto isn't built for it. The
   upgrade path is "switch to EMQX (or NATS, or VerneMQ) and re-render
   the ACLs".
@@ -107,9 +114,12 @@ sustained run-queue length above the number of cores.
   IngestSession row updates, and bundle publishes. Single-node
   Postgres on commodity hardware handles tens-of-thousands of writes
   per second easily.
-* **SQLite (small deployments):** fine up to a few hundred devices
-  with bursty traffic; reads scale fine, but the single-writer
-  serialisation becomes a bottleneck under high write rates.
+* **SQLite (small deployments):** not what the installers generate
+  (they write AshPostgres resources, and the ingest sequence check
+  relies on Postgres's conditional update). With hand-written
+  resources it would do for a few hundred devices with bursty
+  traffic; the single writer becomes the bottleneck under high write
+  rates.
 
 ### When to scale out
 
