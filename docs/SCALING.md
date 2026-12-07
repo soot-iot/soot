@@ -1,5 +1,7 @@
 # Soot — Scaling Cliff
 
+**Status:** Guidance for the implemented single-node topology. The numbers are planning envelopes, not measurements; no benchmark suite exists yet (planned in `SPEC-2.md`). The scale-out steps under each "How" are things an operator does; the framework ships no tooling for them unless a step names a module or task.
+
 The default Soot topology is one Elixir node, one MQTT broker
 (Mosquitto or EMQX single-node), one Postgres for OLTP, one
 ClickHouse for OLAP. This is intentional: a small operator should be
@@ -19,7 +21,7 @@ before you hit this".
                  │   Elixir app (Bandit + Ash + plugs)  │
                  └─┬────────────┬─────────────────┬─────┘
                    │            │                 │
-                   │ MQTT       │ HTTP/2 ingest   │ TLS
+                   │ MQTT       │ HTTPS ingest    │ TLS
                    ▼            ▼                 ▼
            ┌──────────────┐ ┌──────────┐  ┌──────────────┐
            │   Broker     │ │ ClickHouse│  │ Postgres /   │
@@ -38,7 +40,7 @@ before you hit this".
 ### Single-node ceiling
 
 * **Sustained ingest:** ~5–10k batches/sec per app node, depending on
-  Arrow batch size. The `Plug.Ingest` happy path is well under 1ms;
+  Arrow batch size. The `SootTelemetry.Plug.Ingest` happy path is well under 1ms;
   `IngestSession` ETS updates are the dominant cost.
 * **Concurrent device connections:** ~50k MQTT + ingest sessions per
   node before file-descriptor and scheduler-saturation issues
@@ -55,11 +57,11 @@ sustained run-queue length above the number of cores.
 
 ### How
 
-* **Horizontal Elixir nodes behind a TCP / HTTP/2 load balancer.** The
+* **Horizontal Elixir nodes behind a TCP / HTTP load balancer.** The
   ingest endpoint is stateless once the per-(device, stream)
   high-water row exists — any node can serve any device's batch as
   long as the OLTP store is shared.
-* **Pull `Plug.Ingest` into a separate service.** The
+* **Pull `SootTelemetry.Plug.Ingest` into a separate service.** The
   `SootTelemetry.Writer` behavior is the seam: a Rust/Go ingest
   service consumes the same contract bundle, validates fingerprint /
   sequence / rate limits the same way, and writes to ClickHouse

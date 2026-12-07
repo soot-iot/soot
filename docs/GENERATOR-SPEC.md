@@ -1,18 +1,21 @@
 # Soot — Generator Specification
 
-**Status:** Shipped 2026-04-26
+**Status:** Implemented (see below)
 **Audience:** Implementers landing the per-library Igniter installers
 and the umbrella `soot.install` orchestration. Read alongside
 `UI-SPEC.md` (which establishes the high-level installer contract);
 this document is the precise file-by-file manifest of what each
 installer scaffolds and what defaults the generator ships.
 
-**Implementation status:** All seven per-library installers, the
-umbrella `soot.install`, the example `--example` resources, and the
-revamped `soot.demo.seed` shipped 2026-04-26. 598 tests pass across
-the eight library repositories (ash_pki / ash_mqtt / soot_core /
-soot_telemetry / soot_segments / soot_contracts / soot_admin / soot);
-one pre-existing PKCS11 fixture failure in ash_pki is unrelated.
+**Implementation status:** implemented. All seven per-library
+installers, the umbrella `soot.install` and the `--example` resources
+exist on each repository's `main`. Each library's installer and its
+tests are authoritative for the exact files written; where this
+manifest and an installer disagree, the installer wins. Known
+differences: the seed task is `mix soot.seed [--demo]` (called
+`mix soot.seed --demo` when this was written), it leaves the demo
+devices `:unprovisioned` rather than `:operational`, and its
+`--simulator` flag does not insert telemetry (§8).
 
 ## 1. Purpose
 
@@ -83,7 +86,7 @@ ash.setup` (the demo seed runs as a `delay_task` after migrations).
 
 ## 4. Removed
 
-- `/home/lawik/sprawl/soot/soot_example/` — the old `mix soot.new`
+- `soot_example/` — the old `mix soot.new`
   output. Deleted in this work; it was a stub `Plug.Router` skeleton
   with nothing wired up. The new generator path replaces it.
 - The `soot_example` reference is removed from any docs that pointed
@@ -222,7 +225,7 @@ defmodule MyIot.Devices.Device.Shadow do
 end
 ```
 
-### Example seed data (`mix soot.demo.seed`, run automatically after
+### Example seed data (`mix soot.seed --demo`, run automatically after
 `ash.setup` when `--example`)
 
 - Tenant: `demo`.
@@ -391,7 +394,7 @@ Updates needed:
 
 - Default `--example` to `true` (currently defaults to `false`). Pass
   `--example` through to every child via `argv`.
-- Schedule `Igniter.delay_task("soot.demo.seed", ["--example"])` when
+- Schedule `Igniter.delay_task("soot.seed", ["--demo"])` when
   `--example` is on (currently does this but only when explicitly
   set).
 - Remove the warning-and-skip path for missing child installers — by
@@ -404,7 +407,7 @@ If `--example`:
 
 ## 8. Demo seed updates
 
-`mix soot.demo.seed` (in `soot/`) needs:
+`mix soot.seed --demo` (in `soot/`) needs:
 
 - Replace the `vibration` stream with `outdoor_temperature` (when
   `--example`).
@@ -477,7 +480,7 @@ locked in:
 
 - Delete `soot_example/`.
 - Default `mix soot.install --example` ON.
-- Update `mix soot.demo.seed` to plant `outdoor_temperature` + shadow.
+- Update `mix soot.seed --demo` to plant `outdoor_temperature` + shadow.
 
 ### Phase G2 — Per-library installers
 

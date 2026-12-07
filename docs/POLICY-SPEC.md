@@ -1,6 +1,11 @@
 # Soot — Authorization Policy Specification
 
-**Status:** Draft v1 (2026-04-29)
+**Status:** Implemented for the backend libraries (rollout phases
+P1–P5 in §9): `ash_pki`, `soot_core`, `soot_telemetry`,
+`soot_segments` and `soot_contracts` each ship an `Actors` module,
+default policies and an in-repo no-`authorize?: false` credo check.
+Planned: the shared `soot_credo` package (P6) and role-based policies
+for admin views in `soot_admin` (P7).
 **Audience:** Implementers landing per-library Actor modules, default
 policies, test helpers, and CI guards across the soot ecosystem. Read
 alongside `SPEC.md` (overall framework), `GENERATOR-SPEC.md` (what
@@ -465,9 +470,8 @@ turns red and CI blocks.
 
 ## 11. References
 
-- Working-directory CLAUDE.md (`/home/lawik/sprawl/soot/CLAUDE.md`) —
-  canonical tooling baseline; this spec adds the credo check to that
-  baseline.
+- Each repository's CI workflow (`.github/workflows/elixir.yml`) is the
+  tooling baseline; this spec adds the credo check to it.
 - `SPEC.md` §2 principle 6 ("Ash extensions, not bespoke runtime") —
   default policies are the policy-side expression of that principle.
 - `INTEGRATION-SPEC.md` — mTLS contract; Section 3.1's resolver plug
