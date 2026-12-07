@@ -1,6 +1,12 @@
 # Soot — Device-Side Libraries
 
-**Status:** Draft v1
+**Status:** `soot_device_protocol` (§5) and `soot_device` (§6) are
+implemented and on `main` in their own repositories; their READMEs and
+moduledocs are authoritative for exact option names. `soot_device_test`
+(§7) was never built as a package: its fixtures ship inside
+`soot_device_protocol` as `SootDeviceProtocol.Test.*`. A
+`soot_device_nerves` shim (§8, phase D5) is planned. Sections that
+differ from this summary carry their own status line.
 **Audience:** Device library implementers (Elixir / Nerves)
 **Companion:** `SPEC.md` (backend v0.1, shipped) and `SPEC-2.md`
 (backend v0.2, planned). The device side consumes the contract bundle
@@ -14,8 +20,9 @@ device and honors the protocol contract published by the backend. The
 goals are the same as the backend's:
 
 1. **Lean by default.** A device needing only telemetry + shadow runs
-   on a small Nerves target with one MQTT connection and one HTTP/2
-   long-lived ingest connection.
+   on a small Nerves target with one MQTT connection and HTTPS
+   uploads to the ingest endpoint. The default dependency set is pure
+   Elixir: no NIF is added to the firmware.
 2. **The contract bundle is the source of truth.** Nothing in the
    device library hardcodes topic shapes, schema descriptors, or
    trust material; everything flows from a fetched and verified
@@ -45,11 +52,14 @@ Non-Elixir runtimes are sketched at the protocol level only.
    fingerprint-mismatch from `/ingest` *fetches the new bundle*; it
    does not silently retry against the old fingerprint.
 4. **Local-first telemetry.** Network outages are the rule, not the
-   exception. The telemetry pipeline buffers locally (Dux) and
-   uploads when a path is available; loss is a conscious operator
-   choice (configurable retention), never a bug.
+   exception. Numeric data is stored on the device in Mobius and
+   uploaded in batches when a path is available; what survives a long
+   outage is what the Mobius history still holds (§5.4), a documented
+   property rather than a surprise.
 5. **No backend RPC for runtime decisions.** The device decides what
-   to publish, when to reconnect, what to retain locally. The
+   to publish, when to reconnect, what to retain locally, and which
+   streams are reported immediately and which are batched (that
+   choice belongs to the application layer, `soot_device`). The
    backend provides the contract; the device runs against it.
 6. **Declarative is sugar.** Anything the DSL does, the operator can
    do by hand against the imperative API and get the same behavior.
@@ -65,11 +75,10 @@ Repeated from `SPEC.md` §6 for the device-side audience:
    but not required.
 3. **Commands.** Subscribe to command topics, dispatch to handlers,
    publish responses with correlation IDs and content type.
-4. **Telemetry.** Produce Arrow batches conforming to the active
-   schema, include monotonic sequence numbers per stream, deliver via
-   the ingest endpoint (default) or via Dux's ADBC path (when devices
-   have direct ClickHouse identity, which is rare). Buffer locally
-   during connectivity loss.
+4. **Telemetry.** Produce Arrow IPC stream batches conforming to the
+   active schema, include monotonic sequence numbers per stream, and
+   deliver them to the ingest endpoint. Keep data on the device during
+   connectivity loss.
 5. **Contract refresh.** Poll or subscribe for contract bundle
    changes, reconfigure on bundle version change. Handle
    schema-mismatch rejections from the ingest endpoint by fetching
@@ -86,14 +95,13 @@ expected and supported.
 |-------------------------------|------------------------------------------------------------------------|
 | `soot_device_protocol`        | Imperative implementation of the five behaviors. Ships as a set of supervised GenServers with documented APIs and replaceable behaviors. |
 | `soot_device`                 | Declarative DSL on top of `soot_device_protocol`. Compile-time generation that wires the imperative components from a `device do …` block. |
-| `soot_device_test`            | Test fixtures and simulators: an in-memory broker shim, an in-memory ingest endpoint, fake contract bundle producer. |
+| `soot_device_test`            | Not a package. The fixtures it was meant to hold (in-memory MQTT transport, ingest plug, signed test bundles) ship in `soot_device_protocol` (§7). |
 
 Boundary rules (mirroring `SPEC.md` §4):
 
-* `soot_device_protocol` and `soot_device` ship as separate hex
-  packages so the imperative layer is usable without pulling in the
-  DSL framework.
-* `soot_device_test` is a test-only dep.
+* `soot_device_protocol` and `soot_device` are separate packages so
+  the imperative layer is usable without pulling in the DSL framework.
+  Neither is on Hex yet; both are consumed as GitHub dependencies.
 * No device library depends on a backend library at runtime. The
   device fetches the contract bundle over HTTPS; it does not import
   `soot_core` / `soot_telemetry` / etc.
@@ -114,10 +122,11 @@ shadow for a sensor that has no settable state).
 
 #### `SootDeviceProtocol.MQTT.Client`
 
-Wrapper around an MQTT 5 client (initial pick: `:emqtt`, the same
-client `ash_mqtt`'s runtime uses on the backend; alternative pick:
-`tortoise_mqtt` if `:emqtt`'s C-NIF dependency is a problem on a
-target). Connects with mTLS using the operational cert + key from
+Wrapper around an MQTT 5 client behind a transport behaviour. The
+real transport is `:emqtt` (the same client `ash_mqtt`'s runtime uses
+on the backend), an *optional* dependency because it builds the
+`quicer` NIF; `MQTT.Transport.Test` is an in-memory transport for
+host tests. Connects with mTLS using the operational cert + key from
 the device's identity store.
 
 API:
@@ -180,39 +189,52 @@ of correlation and reply-topic publication.
 
 #### `SootDeviceProtocol.Telemetry.Pipeline`
 
-`Duxedo`-backed buffer plus an uploader. Writes go through this; the
-uploader either:
+Uploads telemetry to `POST /ingest/<stream>` on the backend,
+mTLS-authenticated with the operational identity, with the headers
+`SootTelemetry.Plug.Ingest` requires (`x-stream`,
+`x-schema-fingerprint`, `x-sequence-start`, `x-sequence-end`). The
+body is an Arrow IPC *stream* (content type
+`application/vnd.apache.arrow.stream`) produced by
+`Telemetry.Encoder.Arrow` from the stream's schema descriptor in the
+contract bundle. The backend hands the body to ClickHouse unchanged
+as `FORMAT ArrowStream`, so the columns must match the declared
+fields exactly: `server_set` fields are not sent, the `monotonic`
+field carries the row's sequence number, and required fields are
+validated before encoding.
 
-* **Default path:** posts Arrow IPC batches to `/ingest/<stream>` on
-  the backend, mTLS-authenticated, with the headers the backend's
-  `Plug.Ingest` requires (`x-stream`, `x-schema-fingerprint`,
-  `x-sequence-start`, `x-sequence-end`).
-* **ADBC-direct path:** writes directly to ClickHouse over ADBC. Only
-  meaningful when the device has direct ClickHouse identity, which
-  is rare; default off.
+The pipeline does not own a telemetry buffer. Mobius (§5.4) is the
+on-device store for numeric data; the pipeline is given the name of a
+Mobius instance that the host application (or `soot_device`) starts.
+Each stream runs in one of two modes:
 
-Tabular storage on the device is delegated to `:duxedo`
-(see §5.5). The pipeline does not own its own buffer — it asks
-duxedo for an Arrow IPC view of the next batch, posts it, and
-on success drops the rows back through duxedo.
+* **batch.** The stream's numeric fields are bound to Mobius metrics
+  (metric name, metric type, tags). On each upload interval the
+  pipeline reads Mobius history from a persisted per-stream cursor up
+  to now at the stream's resolution, joins the metrics by timestamp
+  into one row per window (`Telemetry.Windows`), encodes and posts.
+  The cursor and the sequence high-water mark are persisted through
+  `SootDeviceProtocol.Storage` and advance only when the backend
+  accepts the batch, so a restart neither repeats nor skips windows.
+* **immediate.** A row is encoded and posted as soon as it is
+  reported. A small bounded in-memory outbox (`Telemetry.Outbox`)
+  with capped exponential backoff covers transient failures; it does
+  not survive a restart. The same measurement still lands in Mobius
+  when a metric is defined for it.
 
-Buffer semantics (provided by duxedo):
-
-* Bounded by `:retention_bytes` (default ~64 MiB) and
-  `:retention_rows` (default ~1 M); whichever fires first triggers
-  drop-oldest.
-* Each row is keyed by stream + monotonic sequence number per
-  stream. The sequence number is generated locally and persisted
-  across reboots.
-* Upload retries with capped exponential backoff; transient HTTP
-  errors keep the row, permanent errors (409 fingerprint mismatch,
-  410 stream retired) drop the row and trigger a contract refresh.
+A stream uploads nothing until the contract bundle has supplied its
+fingerprint and descriptor. Response handling: transient HTTP errors
+keep the data and back off; `409` (fingerprint mismatch or sequence
+regression) triggers a contract refresh; `410` / `423` (stream
+retired / paused) stop uploads for that stream until the contract
+says otherwise.
 
 API:
 
-* `write/3` — stream name, row, opts.
+* `report/3` — stream name and row, for immediate streams.
+* `configure_stream/3`, `apply_contract/2` — stream configuration
+  and the fingerprints/descriptors from a new bundle.
 * `flush/1` — force an upload attempt.
-* `stats/1` — row count, byte count, oldest-row age.
+* `stats/1` — per-stream cursor, sequence and outbox state.
 
 #### `SootDeviceProtocol.Contract.Refresh`
 
@@ -224,8 +246,9 @@ already has. On success:
 
 * Reconfigures the MQTT client's subscriptions per the new
   `topics.json`.
-* Reconfigures the telemetry pipeline's known schemas per the new
-  `streams/*.json`.
+* Hands the bundle to the telemetry pipeline
+  (`Telemetry.Pipeline.apply_contract/2`), which takes each stream's
+  fingerprint and schema descriptor from it.
 * Persists the new bundle locally.
 
 On failure (network, signature mismatch): retries with backoff;
@@ -256,16 +279,17 @@ API:
 
 ### 5.2 Storage abstraction
 
-A small `SootDeviceProtocol.Storage` behavior with an
-`Local` (file-system, default for Nerves) and an `Ets` (in-memory,
-default for the host VM) implementation. Components that persist
+A small `SootDeviceProtocol.Storage` behavior with a
+`Local` (file-system, default for Nerves) and a `Memory` (ETS,
+for the host VM and tests) implementation. This is a key/value store
+for identity, the cached bundle, shadow state, upload cursors and
+sequence numbers; telemetry data itself lives in Mobius. Components that persist
 across reboots take a storage handle in their start_link opts.
 
 ### 5.3 Supervision tree
 
 ```
 SootDeviceProtocol.Supervisor (:rest_for_one)
-├─ Storage.Local
 ├─ Enrollment   (if not enrolled, blocks the rest)
 ├─ MQTT.Client
 ├─ Contract.Refresh
@@ -275,49 +299,55 @@ SootDeviceProtocol.Supervisor (:rest_for_one)
 ```
 
 `:rest_for_one` so a transport layer crash takes the dependent
-processes down with it; the storage and enrollment layers are
-independent.
+processes down with it. Storage is opened by the caller and passed
+in. Mobius is started by the caller before this supervisor and named
+through the pipeline's `:mobius` option; the protocol layer never
+starts it.
 
-### 5.4 Tabular storage — `:duxedo`
+### 5.4 On-device data — Mobius and Arrow
 
-Devices need a place to hold tabular data: telemetry batches waiting
-for upload, sensor readings being aggregated locally, BEAM /
-application metrics. `Duxedo` is the canonical answer.
+Devices need a place to hold numeric data: sensor readings being
+aggregated locally, BEAM and application metrics, and whatever is
+waiting for the next upload. [Mobius](https://github.com/mobius-home/mobius)
+is that place, for sensor data and device metrics alike. It is a
+small pure-Elixir round-robin store fed by ordinary `:telemetry`
+events through `Telemetry.Metrics` definitions, which is how Nerves
+devices already measure themselves.
 
-It is a small DuckDB-backed library (in-memory + on-disk archive,
-periodic flush, retention policies, Arrow IPC export) that ships
-independently of soot — operators with no soot stack at all should
-still find it useful for any "store tabular data on a Nerves device
-and ship it elsewhere later" job. It lives at
-`/home/lawik/sprawl/soot/duxedo/` for proximity to the framework but
-holds no soot-specific code.
+How values move:
 
-Soot uses duxedo in two roles:
+* **In.** Application code (or a `soot_device` sampler) calls
+  `:telemetry.execute/3`. Mobius records each metric the host
+  registered: `last_value`, `counter`, `sum` or `summary`.
+* **Aggregation.** Mobius keeps tiered history. With its default
+  tiers that is per-second snapshots for 2 minutes, per-minute for
+  2 hours, hourly for 2 days and daily for 60 days.
+* **Out.** For a batch stream the pipeline reads the history since
+  its cursor and builds one row per resolution window: the value at
+  the end of the window for `last_value`, the increase over the
+  window for `counter` / `sum`, and the average (or another
+  statistic) for `summary`. Rows are encoded as an Arrow IPC stream
+  with the pure-Elixir [`arrow`](https://github.com/lawik/arrow)
+  library and posted to the ingest endpoint.
 
-* **Streams.** Each `:soot_telemetry` stream becomes a typed table
-  in duxedo. `Telemetry.Pipeline.write/3` does a bulk insert; the
-  uploader pulls a batch back as Arrow IPC and posts it. The
-  retention policy drops oldest-first when the budget is exceeded.
-* **Self-metrics (optional).** Duxedo's existing collector subscribes
-  to the device's `:telemetry` events (BEAM memory, request
-  latency, dhcp lease grants, …) and folds them into the
-  `observations` / `events` tables; an operator that wants those
-  uploaded sets up a stream that points at them.
+Outage semantics follow from the tiers and are stated to operators
+as such. A stream with a one-minute resolution catches up with full
+one-minute rows after an outage of up to 2 hours; a longer outage is
+filled in with one row per hour, then one per day, and nothing older
+than 60 days. In the coarser rows counter/sum increases and summary
+statistics remain exact for the stretch each row covers, while
+last-value columns hold only the value at each retained snapshot. A
+sub-minute resolution only holds over the per-second tier. Mobius
+history survives a reboot as far as it was saved: on clean shutdown
+and every `autosave_interval` seconds when set.
 
-Duxedo's API surface for soot:
+Non-numeric or event-shaped data (a door opening, a fault code) does
+not fit a metrics store; it goes through an immediate stream and is
+posted row by row.
 
-* `Duxedo.Streams.define/3` — declare a typed table from an Arrow
-  schema (or a simpler Elixir map of `name → type`).
-* `Duxedo.Streams.append/3` — bulk-insert rows.
-* `Duxedo.Streams.take_oldest/3` — pull the next batch (rows + the
-  sequence numbers).
-* `Duxedo.Streams.drop_through/3` — drop rows up to a sequence after
-  the upload succeeds.
-* `Duxedo.Streams.to_arrow_ipc/2` — Arrow IPC bytes of a batch,
-  ready to post.
-
-Boundary rule: nothing in `Duxedo.*` references soot. The soot
-device library consumes the API; non-soot users do too.
+Boundary rule: Mobius and `arrow` know nothing about soot. The
+protocol layer reads Mobius through `Telemetry.MobiusReader` and takes
+the instance name as an option.
 
 ### 5.5 Non-goals for v1
 
@@ -345,35 +375,74 @@ would have written by hand.
 defmodule MyDevice do
   use SootDevice,
     contract_url: "https://soot.example.com/.well-known/soot/contract",
+    enroll_url: "https://soot.example.com/enroll",
     serial: "ACME-EU-WIDGET-0001-000001"
 
   identity do
-    bootstrap_cert_path "/data/pki/bootstrap.pem"
-    bootstrap_key_path  "/data/pki/bootstrap.key"
-    operational_storage :file_system
+    bootstrap_cert_path "/etc/soot/bootstrap.pem"
+    bootstrap_key_path "/etc/soot/bootstrap.key"
+    trust_pem_path "/etc/soot/trust.pem"
+    storage_dir "/data/soot"
   end
 
   shadow do
-    on_change :led, &handle_led/2
-    on_change :sample_rate, &handle_sample_rate/2
-
-    report :uptime_s, every: :minute, value: &uptime/0
-    report :firmware_version, value: "0.4.2"
+    on_change :led, &MyDevice.handle_led/2
+    report :firmware_version, value: "1.4.0"
+    report :uptime_s, value: &MyDevice.uptime/0, every: {1, :minute}
   end
 
   commands do
-    handle :reboot, &handle_reboot/2
-    handle :read_config, &handle_read_config/2
+    handle :reboot, &MyDevice.handle_reboot/2, payload_format: :empty
   end
 
   telemetry do
-    stream :vibration do
-      sample interval: 100, source: &read_vibration/0
-      sequence_persist :file_system
+    # Batched: one row per minute, uploaded every five.
+    stream :environment do
+      report :batch, every: {5, :minute}, resolution: {1, :minute}
+      metric :temperature_c, :last_value
+      metric :humidity, :summary
+      metric :door_opens, :counter, "door.opened.count"
+      sample interval: {1, :second}, source: &MyDevice.read_environment/0
+    end
+
+    # Immediate: each row goes out when it is reported.
+    stream :door do
+      report :immediate
     end
   end
 end
 ```
+
+The `telemetry` section is where the application-layer decision
+lives: each stream is either `report :batch` (rows derived from
+Mobius history on an interval) or `report :immediate` (each row
+posted when `MyDevice.report/2` is called or the stream's sampler
+returns one). `metric field, type` registers a Mobius metric and
+binds it to a field of the stream's schema; `sample` starts a
+sampler process that calls `source` and emits the `:telemetry`
+events that feed Mobius. Verifiers reject nonsense such as a batch
+stream without metrics.
+
+Two further sections configure what runs next to the protocol
+components:
+
+* `mobius do … end` — the Mobius instance the device starts
+  (persistence directory, default `/data`; autosave interval, default
+  300 s; an optional clock gate for devices that boot without the
+  time; extra metrics), or `start? false` when the host runs its own.
+  A small set of BEAM self-metrics (`soot_device.vm.*`: memory,
+  process count, run queue, atom count, port count) is recorded into
+  the same instance by default.
+* `health do … end` — [MobiusSmarts](https://github.com/lawik/mobius_smarts)
+  watches the Mobius history for anomalies. It starts with a tame
+  default (memory, process count and run queue at one-minute
+  resolution, a budget of one false alarm a week, no ceilings or
+  trend projections unless declared) and can be adjusted or disabled.
+  `MyDevice.health/0` returns its status; findings are also emitted
+  as `:telemetry` events. Delivering alerts is the application's job.
+
+MQTT connection options are not part of the DSL; they are passed
+when the device is started (`{MyDevice, mqtt: [...]}`).
 
 ### 6.2 Compile-time generation
 
@@ -390,36 +459,46 @@ component the DSL doesn't anticipate (e.g. a custom
 before upload). Both surfaces operate on the same imperative
 implementation; there is no "around" path.
 
-## 7. `soot_device_test` — fixtures and simulators
+## 7. Test fixtures and simulators
+
+**Status:** implemented inside `soot_device_protocol` as
+`SootDeviceProtocol.Test.*` and `MQTT.Transport.Test` (they ship in
+`lib/` so downstream suites can use them); there is no separate
+`soot_device_test` package.
 
 Used by the device libraries' own test suites and by operators
 testing their device firmware against a synthetic backend.
 
 ### 7.1 In-memory broker shim
 
-A small MQTT-5-shaped server that records publishes, lets tests
-inject inbound messages, and supports the property fields
-(`response_topic`, `correlation_data`, `content_type`) the runtime
-relies on. Mirrors the `AshMqtt.Runtime.Transport.Test` pattern from
-the backend.
+`SootDeviceProtocol.MQTT.Transport.Test`: an in-memory transport that
+records publishes, lets tests inject inbound messages, and supports
+the property fields (`response_topic`, `correlation_data`,
+`content_type`) the runtime relies on.
 
 ### 7.2 In-memory ingest endpoint
 
-A `Plug` that pretends to be `SootTelemetry.Plug.Ingest`: validates
-headers, accepts the body, exposes "what was uploaded" assertions to
-tests.
+`SootDeviceProtocol.Test.Ingest`: a `Plug` that behaves like
+`SootTelemetry.Plug.Ingest`. It validates headers, decodes the Arrow
+body, and exposes what was uploaded to tests. `Test.PlugHTTP` is an
+HTTP client that calls a plug in-process; `Test.FakeHTTP` returns
+stubbed responses.
 
 ### 7.3 Fake contract bundle producer
 
-A function that takes a list of MQTT topic descriptors and stream
-schemas and produces a signed bundle structurally identical to one
-`soot_contracts` would emit — without needing a running backend.
+`SootDeviceProtocol.Test.PKI`: an ephemeral CA plus signed contract
+bundles structurally identical to what `soot_contracts` emits,
+without needing a running backend.
 
 ## 8. Build phases
 
 Each phase produces a working device library that an operator can
 flash to a Nerves target and exercise against the backend stack
 already running from `SPEC.md` v0.1.
+
+**Status:** D1–D4 are implemented. D5 is partly done: the QEMU test
+suite is generated by `mix soot_device.gen.tests` and the fixtures
+exist (§7); the `soot_device_nerves` shim is planned.
 
 ### Phase D1 — `soot_device_protocol` skeleton + enrollment + contract refresh
 
@@ -446,25 +525,23 @@ already running from `SPEC.md` v0.1.
 
 ### Phase D3 — Telemetry pipeline
 
-* `Duxedo`-backed local buffer (one typed table per stream; rows in,
-  Arrow IPC out).
-* HTTP/2 ingest uploader against `/ingest/<stream>`.
-* ADBC-direct uploader (deferred — ADBC ClickHouse driver maturity
-  on Nerves targets is unproven; keep as a code path but don't
-  default it on).
+* Arrow IPC encoder driven by the contract's schema descriptor.
+* Batch streams read from Mobius history with a persisted cursor;
+  immediate streams with a bounded in-memory outbox.
+* HTTPS uploader against `/ingest/<stream>`.
 * Schema-fingerprint mismatch handling: trigger
   `Contract.Refresh.force_refresh/0` on 409.
-* Sequence-number persistence across reboots.
-
-Duxedo's `Streams` API (§5.4) is built as part of this phase; it is
-soot-independent and ships as `:duxedo` on hex.
+* Cursor and sequence-number persistence across reboots.
+* Interoperability check: an encoded batch inserted into a real
+  ClickHouse as `FORMAT ArrowStream` and read back.
 
 **Owner:** Single instance. Depends on D1; can run in parallel with
 D2.
 
 ### Phase D4 — `soot_device` declarative layer
 
-* Spark DSL.
+* Spark DSL, including the batch/immediate decision per stream,
+  samplers, the Mobius instance, self-metrics and health.
 * Compile-time generation into a supervisor + configured imperative
   components.
 * Documentation: how to mix DSL and imperative for a single device.
@@ -474,8 +551,8 @@ D2.
 ### Phase D5 — Nerves integration + simulators + e2e tests
 
 * `:soot_device_nerves` shim with sensible Nerves defaults
-  (storage, time sync, system clock fallback).
-* `soot_device_test` simulators.
+  (storage, time sync, system clock fallback). Planned.
+* Simulators (§7).
 * End-to-end test rig: Nerves QEMU + backend stack, exercises every
   protocol behavior.
 * Documentation: device firmware quickstart from "I have a Nerves
@@ -485,20 +562,22 @@ D2.
 
 ## 9. Dependencies
 
-A consolidated list of expected dependencies; pinning happens at
-implementation time:
+The dependencies the two libraries actually carry:
 
-| dep                     | purpose                                            | choice signal |
-|-------------------------|----------------------------------------------------|---------------|
-| `:emqtt` or `tortoise_mqtt` | MQTT 5 client                                  | mirror the backend's pick once 3b stabilises |
-| `:duxedo`               | tabular store + Arrow IPC export (wraps `:dux` and `:adbc`) | per §5.4 — soot-independent, useful on its own |
-| `:mint` / `:finch`      | HTTP/2 client for ingest + bundle fetch             | pick the one already on the Nerves target      |
-| `:x509`                 | cert + CSR ops                                      | already used backend-side                       |
-| `:telemetry`            | event emission                                      | per §10.1                                       |
+| dep                     | purpose                                            | notes |
+|-------------------------|----------------------------------------------------|-------|
+| `:mobius`               | on-device store for sensor data and metrics         | pure Elixir; GitHub `main` |
+| `:arrow`                | Arrow IPC stream encoding for ingest batches        | pure Elixir; GitHub `main` (0.2 line) |
+| `:mobius_smarts`        | health detection over Mobius history (`soot_device` only) | brings `nx` on its pure-Elixir binary backend |
+| `:emqtt`                | MQTT 5 client                                       | optional; builds the `quicer` NIF |
+| `:httpc` (OTP `inets`)  | HTTPS client for enroll, bundle fetch and ingest    | default `HTTPClient` implementation; the behaviour is swappable |
+| `:x509`                 | cert + CSR ops                                      | already used backend-side |
+| `:telemetry`, `:telemetry_metrics` | event emission and metric definitions    | per §10.1 |
+| `:spark`                | DSL (`soot_device` only)                            | |
 
-Nerves-target portability dictates avoiding heavyweight C-NIFs where
-possible. The MQTT-client choice and duxedo's NIF surface (DuckDB
-via `:dux`) are the two likely friction points.
+Nerves-target portability dictates avoiding C NIFs: nothing in the
+default dependency set has one. The only NIF is behind the optional
+`:emqtt` transport.
 
 ## 10. Cross-cutting
 
@@ -520,15 +599,15 @@ shadow updates.
 * `soot_device_protocol` and `soot_device` unit tests run on the
   host VM with no Nerves target needed; the storage and broker
   layers swap to in-memory fixtures.
-* `soot_device_nerves` integration tests run against a Nerves QEMU
-  target.
-* End-to-end tests in `soot_device_test` boot the backend stack
-  (using the simulators from `SPEC.md` §8.3) plus a host-VM device
-  and exercise the full protocol.
+* The QEMU suite generated into a device project by
+  `mix soot_device.gen.tests` runs against a Nerves QEMU target.
+* The end-to-end run lives in the `soot` repository
+  (`scripts/integration_e2e.sh`, see `INTEGRATION-SPEC.md`): it boots
+  the backend stack and exercises the protocol against it.
 
 ## 11. Open questions (defer)
 
-Not decided; revisit after D3 lands.
+Not decided.
 
 * **Shadow conflict resolution.** v0.1 of the device side does the
   same last-write-wins as the backend's `SootCore.DeviceShadow`. If
@@ -542,9 +621,9 @@ Not decided; revisit after D3 lands.
   Details once the backend's edge-gateway pattern (`SPEC-2.md` §5.4)
   has shape.
 * **Power-constrained scheduling.** Devices that wake briefly,
-  upload, sleep. The protocol supports it (HTTP/2 connections
-  closed cleanly between bursts; MQTT 5 sticky sessions); a Nerves
-  helper for this pattern is a follow-up.
+  upload, sleep. The protocol supports it (batch uploads are single
+  requests; MQTT 5 sticky sessions); a Nerves helper for this pattern
+  is a follow-up.
 
 ## 12. Handoff notes
 
