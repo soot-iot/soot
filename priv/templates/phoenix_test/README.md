@@ -25,8 +25,8 @@ clobbered by the more general `MyApp` rule.
 - `home_test.exs` — `/` renders.
 - `auth_test.exs` — `/sign-in` renders; `/admin` redirects when
   unauthenticated.
-- `admin_test.exs` — registers a user, signs them in via session,
-  visits `/admin` and `/admin/devices`.
+- `admin_test.exs` — plants a user, puts it in the session with a token,
+  visits every admin tab.
 
 These are deliberately minimal smoke tests: they prove the router is
 wired, the auth gate is in effect, and the admin LiveViews mount.

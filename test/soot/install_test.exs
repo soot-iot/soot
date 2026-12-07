@@ -88,14 +88,11 @@ defmodule Mix.Tasks.Soot.InstallTest do
       assert {:ash_postgres, "~> 2.6"} in info.installs
     end
 
-    test "long_doc explains the db_connection workaround constraint" do
-      # `:ch`'s `db_connection ~> 2.9.0` conflicts with what phx.new
-      # locks (~> 2.10) before soot is fetched, so the pin must be a
-      # CLI-level top-level dep — it cannot live inside soot.install.
+    test "long_doc shows the single-flag bootstrap command" do
       doc = Mix.Tasks.Soot.Install.Docs.long_doc()
 
-      assert doc =~ "--install db_connection@2.9.0"
-      assert doc =~ "ch"
+      assert doc =~ "--install gettext@1.0.2,soot@github:soot-iot/soot"
+      refute doc =~ "db_connection"
     end
   end
 
@@ -198,6 +195,29 @@ defmodule Mix.Tasks.Soot.InstallTest do
       assert {:ok, _ast} = Code.string_to_quoted(rewritten)
     end
 
+    test "does not depend on what the generated block contains, and stops at its end" do
+      content = """
+          create :sign_in_with_magic_link do
+            something_new true
+
+            argument :token, :string do
+              sensitive? true
+            end
+          end
+
+          action :request_magic_link do
+            run AshAuthentication.Strategy.MagicLink.Request
+          end
+      """
+
+      rewritten = Mix.Tasks.Soot.Install.rewrite_sign_in_with_magic_link(content)
+
+      refute rewritten =~ "something_new"
+      assert rewritten =~ "    read :sign_in_with_magic_link do\n      description"
+      assert rewritten =~ "sensitive? true"
+      assert rewritten =~ "    action :request_magic_link do\n      run"
+    end
+
     test "is a no-op when the create block isn't present" do
       content = "defmodule Foo do\n  def bar, do: :baz\nend\n"
 
@@ -205,16 +225,17 @@ defmodule Mix.Tasks.Soot.InstallTest do
     end
   end
 
-  describe "router patching" do
+  # The router is patched by the composed installers (soot_core,
+  # soot_telemetry, soot_contracts); these check the composition.
+  describe "router after composing every installer" do
     test "adds the :device_mtls pipeline" do
-      setup_project()
-      |> Igniter.compose_task("soot.install", [])
-      |> assert_has_patch("lib/test_web/router.ex", """
-      + |  pipeline :device_mtls do
-      """)
-      |> assert_has_patch("lib/test_web/router.ex", """
-      + |    plug(AshPki.Plug.MTLS, require_known_certificate: true)
-      """)
+      diff =
+        setup_project()
+        |> Igniter.compose_task("soot.install", [])
+        |> diff(only: "lib/test_web/router.ex")
+
+      assert diff =~ "pipeline :device_mtls do"
+      assert diff =~ "AshPki.Plug.MTLS"
     end
 
     test "mounts the device-facing endpoints under :device_mtls" do
@@ -293,6 +314,7 @@ defmodule Mix.Tasks.Soot.InstallTest do
       assert diff =~ ~s|System.get_env("SOOT_CH_USER"|
       assert diff =~ ~s|"default"|
       assert diff =~ ~s|System.get_env("SOOT_CH_PASSWORD"|
+      assert diff =~ ~s|System.get_env("SOOT_CH_DATABASE"|
       assert diff =~ "SootTelemetry.Writer.ClickHouse"
     end
   end
@@ -475,7 +497,7 @@ defmodule Mix.Tasks.Soot.InstallTest do
 
       assert Enum.any?(
                igniter.notices,
-               &(&1 =~ "Auth strategy: magic_link")
+               &(&1 =~ "auth strategy: magic_link")
              )
     end
 
@@ -486,37 +508,81 @@ defmodule Mix.Tasks.Soot.InstallTest do
 
       assert Enum.any?(
                igniter.notices,
-               &(&1 =~ "Auth strategy: password")
+               &(&1 =~ "auth strategy: password")
              )
 
       refute Enum.any?(
                igniter.notices,
-               &(&1 =~ "Auth strategy: magic_link")
+               &(&1 =~ "auth strategy: magic_link")
              )
     end
 
-    test "schedules soot.seed --demo by default (--example is on)" do
-      igniter =
-        test_project(files: %{})
-        |> Igniter.compose_task("soot.install", [])
+    test "does not run the seed from the installer (the database does not exist yet)" do
+      for argv <- [[], ["--no-example"]] do
+        igniter =
+          test_project(files: %{})
+          |> Igniter.compose_task("soot.install", argv)
 
-      assert Enum.any?(igniter.tasks, fn
-               {"soot.seed", ["--demo" | _], _} -> true
-               {"soot.seed", ["--demo" | _]} -> true
-               _ -> false
-             end)
+        refute Enum.any?(igniter.tasks, &(elem(&1, 0) == "soot.seed"))
+        assert Enum.any?(igniter.notices, &(&1 =~ "mix soot.seed --demo"))
+      end
+    end
+  end
+
+  describe "child_argv/3" do
+    alias Mix.Tasks.Soot.Install
+
+    test "--example only reaches the Soot libraries' installers" do
+      options = [example: true, auth_strategy: "magic_link"]
+
+      assert "--example" in Install.child_argv("soot_core.install", ["--yes"], options)
+      assert "--example" in Install.child_argv("soot_telemetry.install", ["-e"], options)
+      refute "--example" in Install.child_argv("ash.install", ["--yes", "--example"], options)
+      refute "-e" in Install.child_argv("ash_postgres.install", ["-e"], options)
     end
 
-    test "still schedules soot.seed (no --demo) when --no-example is passed" do
-      igniter =
-        test_project(files: %{})
-        |> Igniter.compose_task("soot.install", ["--no-example"])
+    test "--no-example is not forwarded and suppresses --example" do
+      options = [example: false, auth_strategy: "magic_link"]
 
-      assert Enum.any?(igniter.tasks, fn
-               {"soot.seed", argv, _} -> "--demo" not in argv
-               {"soot.seed", argv} -> "--demo" not in argv
-               _ -> false
-             end)
+      assert Install.child_argv("soot_core.install", ["--no-example", "--yes"], options) ==
+               ["--yes"]
+    end
+
+    test "--auth-strategy only reaches the authentication installers" do
+      options = [example: true, auth_strategy: "password"]
+      argv = ["--auth-strategy", "password", "--yes"]
+
+      assert Install.child_argv("ash_authentication.install", argv, options) ==
+               ["--yes", "--auth-strategy", "password"]
+
+      assert Install.child_argv("cinder.install", argv, options) == ["--yes"]
+      assert Install.child_argv("cinder.install", ["--auth-strategy=password"], options) == []
+    end
+  end
+
+  describe "device listener" do
+    test "runtime.exs gets an HTTPS listener that asks for a client certificate" do
+      result =
+        setup_project()
+        |> Igniter.compose_task("soot.install", [])
+
+      diff = diff(result, only: "config/runtime.exs")
+
+      assert diff =~ ~s|System.get_env("SOOT_DEVICE_PORT", "4443")|
+      assert diff =~ "config :test, TestWeb.Endpoint"
+      assert diff =~ "verify: :verify_peer"
+      assert diff =~ "fail_if_no_peer_cert: false"
+      assert diff =~ "File.exists?(soot_tls_cert)"
+    end
+
+    test "is added once" do
+      result =
+        setup_project()
+        |> Igniter.compose_task("soot.install", [])
+        |> apply_igniter!()
+        |> Igniter.compose_task("soot.install", [])
+
+      refute diff(result, only: "config/runtime.exs") =~ "SOOT_DEVICE_PORT"
     end
   end
 

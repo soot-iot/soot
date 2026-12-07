@@ -13,35 +13,46 @@ defmodule Mix.Tasks.Soot.Install.Docs do
     """
     #{short_doc()}
 
-    Composes every per-library installer in dependency order and
-    mounts the device-facing endpoints in the operator's router. See
-    `UI-SPEC.md` in the `soot` package for the full design.
+    Composes every per-library installer in dependency order and adds
+    what belongs to none of them. See `docs/UI-SPEC.md` in the `soot`
+    repository for the design.
 
-    ## Canonical bootstrap (from a clean machine)
-
-    `soot.install` declares `:ash_postgres` in its `installs:` list so
-    igniter adds it to the consumer's `mix.exs` before `ash_postgres.install`
-    is composed (otherwise the task would be unavailable, since
-    ash_postgres is an *optional* transitive of `:ash_authentication`).
-
-    The `--install db_connection@2.9.0` pin works around `:ch`'s
-    `db_connection ~> 2.9.0` requirement vs. the `2.10.x` that
-    `phx.new` locks via Postgrex — that conflict fails at
-    `mix deps.get` *before* soot is fetched, so it can't be moved
-    inside `soot.install`. Drop the flag once `:ch` widens upstream.
+    ## Bootstrap from a clean machine
 
     ```bash
     mix archive.install hex igniter_new
     mix archive.install hex phx_new
-    mix igniter.new my_iot \\
-        --install db_connection@2.9.0,soot \\
-        --with phx.new \\
-        --with-args="--database postgres"
+    mix igniter.new my_iot --with phx.new \\
+        --install gettext@1.0.2,soot@github:soot-iot/soot --yes
     cd my_iot
-    mix ash.setup
-    mix soot.seed --demo   # optional fixture devices
+    mix ash.setup                      # create the database, run migrations
+    mix ash_pki.init --out priv/pki    # CA hierarchy + server certificate
+    mix soot.seed --demo               # tenant, admin user, demo devices
     mix phx.server
     ```
+
+    `gettext@1.0.2` is there because `cinder` (the admin tables)
+    requires `gettext ~> 1.0.0` while `phx.new` locks 1.1; the pin has
+    to be on the command line because dependency resolution fails
+    before this installer is fetched. The README in the `soot`
+    repository continues from here (ClickHouse tables, contract bundle,
+    broker ACL).
+
+    ## What it adds on top of the composed installers
+
+    Each composed installer generates its own resources, domain and
+    routes. This task adds:
+
+      * With `--example`, `<App>.Devices.DeviceShadow`, an example
+        MQTT shadow resource.
+      * `config/runtime.exs`: broker and ClickHouse settings read from
+        the environment, and an HTTPS listener (default port 4443)
+        that asks for a client certificate, enabled once
+        `priv/pki/server_chain.pem` exists. The device endpoints
+        (`/enroll`, `/ingest`, `/.well-known/soot/contract`) only
+        answer on that listener.
+      * On the generated `User`: `:role`, `:tenant_id`, an
+        admin-provisioning action, and public registration disabled.
 
     ## Example
 
@@ -54,9 +65,8 @@ defmodule Mix.Tasks.Soot.Install.Docs do
     * `--example` / `--no-example` — when set (default: ON), each
       child installer runs with `--example` so the generated project
       is populated with illustrative resources (outdoor temperature
-      stream, weather shadow), and `mix soot.seed --demo` is scheduled
-      to run after `ash.setup`. Pass `--no-example` for a clean
-      skeleton (a default tenant + admin user are still seeded).
+      stream, weather shadow). Pass `--no-example` for a clean
+      skeleton. Only the Soot libraries' installers receive the flag.
     * `--auth-strategy <strategy>` — strategy passed through to
       `ash_authentication.install` so the generated `User` resource
       ships with a working auth flow. Defaults to `magic_link`,
@@ -77,7 +87,7 @@ if Code.ensure_loaded?(Igniter) do
     use Igniter.Mix.Task
 
     # The order matters: each child relies on resources / config the
-    # earlier ones produced. Mirrors UI-SPEC §4.
+    # earlier ones produced.
     @child_installers [
       "ash.install",
       "ash_postgres.install",
@@ -125,16 +135,15 @@ if Code.ensure_loaded?(Igniter) do
     @impl Igniter.Mix.Task
     def igniter(igniter) do
       options = igniter.args.options
-      child_argv = build_child_argv(igniter.args.argv, options)
 
       igniter
       |> include_existing_marker_files()
-      |> compose_children(child_argv)
+      |> compose_children(igniter.args.argv, options)
       |> ensure_citext_extension()
       |> generate_example_shadow(options)
-      |> mount_device_pipeline()
       |> patch_broker_runtime_config()
       |> patch_clickhouse_runtime_config()
+      |> patch_device_listener_runtime_config()
       |> patch_user_resource()
       |> patch_router_disable_registration()
       |> note_next_steps(options)
@@ -211,39 +220,45 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
-    # `--example` defaults to true at the umbrella level. When it is
-    # set, make sure children that read `igniter.args.options[:example]`
-    # see it explicitly in argv (their own defaults are false). When
-    # the operator passed `--no-example`, leave argv alone.
+    # What each child is run with:
     #
-    # `--auth-strategy` defaults to `magic_link` so a fresh project
-    # gets a working sign-in path out of the box. Without this,
-    # `ash_authentication.install` generates a `User` with no
-    # `strategies` block while `ash_authentication_phoenix.install`
-    # still wires `magic_sign_in_route(...)` into the router — sign-in
-    # then 404s / crashes because the named strategy doesn't exist.
-    defp build_child_argv(argv, options) do
+    #   * `--example` only reaches the Soot libraries. `ash.install
+    #     --example` would plant Ash's helpdesk demo in the project.
+    #   * `--auth-strategy` only reaches the two authentication
+    #     installers. It defaults to `magic_link`: without a strategy
+    #     `ash_authentication.install` generates a `User` with no
+    #     `strategies` block and sign-in has nothing to work with.
+    #   * everything else the operator typed (`--yes`, ...) reaches
+    #     every child.
+    @example_children ~w(ash_pki.install soot_core.install ash_mqtt.install
+                         soot_telemetry.install soot_segments.install
+                         soot_contracts.install soot_admin.install)
+    @auth_children ~w(ash_authentication.install ash_authentication_phoenix.install)
+
+    @doc false
+    def child_argv(task, argv, options) do
       argv
-      |> maybe_append_example(options)
-      |> maybe_append_auth_strategy(options)
+      |> strip_flags(["--example", "--no-example", "-e"])
+      |> strip_option("--auth-strategy")
+      |> maybe_append(task in @example_children and options[:example] == true, ["--example"])
+      |> maybe_append(
+        task in @auth_children and is_binary(options[:auth_strategy]),
+        ["--auth-strategy", to_string(options[:auth_strategy])]
+      )
     end
 
-    defp maybe_append_example(argv, options) do
-      cond do
-        "--example" in argv or "-e" in argv -> argv
-        "--no-example" in argv -> argv
-        options[:example] -> argv ++ ["--example"]
-        true -> argv
+    defp strip_flags(argv, flags), do: Enum.reject(argv, &(&1 in flags))
+
+    defp strip_option(argv, name) do
+      case Enum.split_while(argv, &(&1 != name)) do
+        {before, [^name, _value | rest]} -> before ++ rest
+        {before, [^name]} -> before
+        {before, []} -> Enum.reject(before, &String.starts_with?(&1, name <> "="))
       end
     end
 
-    defp maybe_append_auth_strategy(argv, options) do
-      cond do
-        "--auth-strategy" in argv -> argv
-        is_binary(options[:auth_strategy]) -> argv ++ ["--auth-strategy", options[:auth_strategy]]
-        true -> argv
-      end
-    end
+    defp maybe_append(argv, true, extra), do: argv ++ extra
+    defp maybe_append(argv, false, _extra), do: argv
 
     # `ash_authentication.install` and friends call
     # `Igniter.apply_and_fetch_dependencies/2` deep in their chain
@@ -255,7 +270,7 @@ if Code.ensure_loaded?(Igniter) do
     # own repos.
     @test_mode_skip ~w(ash_authentication.install ash_authentication_phoenix.install)
 
-    defp compose_children(igniter, argv) do
+    defp compose_children(igniter, argv, options) do
       Enum.reduce(@child_installers, igniter, fn task, igniter ->
         cond do
           igniter.assigns[:test_mode?] == true and task in @test_mode_skip ->
@@ -285,7 +300,7 @@ if Code.ensure_loaded?(Igniter) do
             """)
 
           true ->
-            Igniter.compose_task(igniter, task, argv)
+            Igniter.compose_task(igniter, task, child_argv(task, argv, options))
         end
       end)
     end
@@ -339,19 +354,13 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
+    # Only installers that are not safe to run twice have a marker.
+    # The Soot libraries' installers check for their own modules and
+    # are simply composed again.
     @child_markers %{
       "ash_authentication.install" => {:app, "Accounts.User"},
       "ash_authentication_phoenix.install" => {:web, "AuthController"},
       "ash_postgres.install" => {:app, "Repo"},
-      "ash_phoenix.install" => nil,
-      "ash.install" => nil,
-      "cinder.install" => nil,
-      "ash_pki.install" => {:app, "Pki"},
-      "soot_core.install" => {:app, "Devices"},
-      "ash_mqtt.install" => nil,
-      "soot_telemetry.install" => {:app, "Telemetry"},
-      "soot_segments.install" => {:app, "Segments"},
-      "soot_contracts.install" => {:app, "Contracts"},
       "soot_admin.install" => {:web, "AdminLayouts"}
     }
 
@@ -434,7 +443,7 @@ if Code.ensure_loaded?(Igniter) do
               qos 1
               retain true
               payload_format :json
-              acl :tenant_isolated
+              acl :device_owned
 
               desired_attributes [:weather_enabled, :weather_interval_s, :label]
               reported_attributes [
@@ -453,81 +462,10 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
-    defp mount_device_pipeline(igniter) do
-      {igniter, router} =
-        Igniter.Libs.Phoenix.select_router(
-          igniter,
-          "Which Phoenix router should the Soot device-facing endpoints be mounted in?"
-        )
-
-      if router do
-        igniter
-        |> add_device_mtls_pipeline(router)
-        |> add_device_scope(router)
-      else
-        Igniter.add_warning(igniter, """
-        No Phoenix router found. The device-facing endpoints
-        (/enroll, /ingest, /.well-known/soot/contract) were not
-        mounted. Set up a Phoenix router and re-run
-        `mix igniter.install soot`.
-        """)
-      end
-    end
-
-    defp add_device_mtls_pipeline(igniter, router) do
-      {igniter, has_pipeline?} =
-        Igniter.Libs.Phoenix.has_pipeline(igniter, router, :device_mtls)
-
-      if has_pipeline? do
-        igniter
-      else
-        Igniter.Libs.Phoenix.add_pipeline(
-          igniter,
-          :device_mtls,
-          "plug AshPki.Plug.MTLS, require_known_certificate: true",
-          router: router
-        )
-      end
-    end
-
-    defp add_device_scope(igniter, router) do
-      if device_scope_present?(igniter, router) do
-        igniter
-      else
-        Igniter.Libs.Phoenix.add_scope(
-          igniter,
-          "/",
-          """
-          pipe_through :device_mtls
-
-          forward "/enroll", SootCore.Plug.Enroll
-          forward "/ingest", SootTelemetry.Plug.Ingest
-          forward "/.well-known/soot/contract", SootContracts.Plug.WellKnown
-          """,
-          router: router
-        )
-      end
-    end
-
-    # The device scope is uniquely identifiable by the SootCore.Plug.Enroll
-    # forward. If we already see it in the router, the scope is mounted.
-    defp device_scope_present?(igniter, router) do
-      {_, _source, zipper} = Igniter.Project.Module.find_module!(igniter, router)
-
-      case Igniter.Code.Common.move_to(zipper, fn z ->
-             Igniter.Code.Function.function_call?(z, :forward, 2) and
-               Igniter.Code.Function.argument_equals?(z, 1, SootCore.Plug.Enroll)
-           end) do
-        {:ok, _} -> true
-        :error -> false
-      end
-    end
-
-    # Patches `config/runtime.exs` with the operator's broker
-    # connection settings, all driven from env so the same release
-    # can roll across environments without recompilation. Defaults
-    # match the dev/test layout that `mix ash_pki.init --out priv/pki`
-    # produces and a local EMQX listening on 8883 with mTLS.
+    # Broker connection settings in `config/runtime.exs`, read from the
+    # environment so one release works in every environment. The
+    # defaults are the files `mix ash_pki.init --out priv/pki` writes
+    # and a broker with a TLS listener on localhost:8883.
     defp patch_broker_runtime_config(igniter) do
       igniter
       |> set_runtime_env(:ash_mqtt, [:broker_url], "ssl://localhost:8883", "SOOT_BROKER_URL")
@@ -541,13 +479,10 @@ if Code.ensure_loaded?(Igniter) do
       |> set_runtime_env(:ash_mqtt, [:key_path], "priv/pki/server_key.pem", "SOOT_BROKER_KEY")
     end
 
-    # Threads ClickHouse connection settings into `config/runtime.exs`
-    # so the same release can target a different cluster per env. The
-    # URL knob seeds `:soot_telemetry, :clickhouse_url` (the key the
-    # writer setup notice already documents); username/password seed
-    # the keys `SootTelemetry.Writer.ClickHouse` reads at boot, so an
-    # E2E run that exports `SOOT_CH_USER` / `SOOT_CH_PASSWORD` reaches
-    # ClickHouse with non-default credentials without recompiling.
+    # ClickHouse connection settings in `config/runtime.exs`:
+    # `:clickhouse_url` plus the database and credentials
+    # `SootTelemetry.Writer.ClickHouse` (and `mix soot_telemetry.migrate`)
+    # connect with.
     defp patch_clickhouse_runtime_config(igniter) do
       igniter
       |> set_runtime_env(
@@ -555,6 +490,12 @@ if Code.ensure_loaded?(Igniter) do
         [:clickhouse_url],
         "http://localhost:8123",
         "SOOT_CH_URL"
+      )
+      |> set_runtime_env(
+        :soot_telemetry,
+        [SootTelemetry.Writer.ClickHouse, :database],
+        "default",
+        "SOOT_CH_DATABASE"
       )
       |> set_runtime_env(
         :soot_telemetry,
@@ -568,6 +509,59 @@ if Code.ensure_loaded?(Igniter) do
         "",
         "SOOT_CH_PASSWORD"
       )
+    end
+
+    # The device endpoints sit behind `AshPki.Plug.MTLS`, which reads
+    # the client certificate from the TLS handshake, so they need a
+    # listener that terminates TLS and asks for one. `phx.new` only
+    # configures plain HTTP. This adds an HTTPS listener to the same
+    # endpoint; browsers reach the admin UI on either port because a
+    # client certificate is requested, not required. It is only
+    # configured once the server certificate exists, so the app still
+    # boots before `mix ash_pki.init` has run.
+    defp patch_device_listener_runtime_config(igniter) do
+      app = Igniter.Project.Application.app_name(igniter)
+      {igniter, endpoint} = endpoint_module(igniter)
+
+      code = """
+      # Device-facing HTTPS listener (mutual TLS). Added by `mix soot.install`.
+      soot_tls_cert = System.get_env("SOOT_TLS_CERT", "priv/pki/server_chain.pem")
+      soot_tls_key = System.get_env("SOOT_TLS_KEY", "priv/pki/server_key.pem")
+      soot_tls_ca = System.get_env("SOOT_TLS_CA", "priv/pki/trust_bundle.pem")
+
+      if File.exists?(soot_tls_cert) and File.exists?(soot_tls_key) and File.exists?(soot_tls_ca) do
+        config :#{app}, #{inspect(endpoint)},
+          https: [
+            port: String.to_integer(System.get_env("SOOT_DEVICE_PORT", "4443")),
+            certfile: soot_tls_cert,
+            keyfile: soot_tls_key,
+            thousand_island_options: [
+              transport_options: [
+                cacertfile: soot_tls_ca,
+                verify: :verify_peer,
+                fail_if_no_peer_cert: false
+              ]
+            ]
+          ]
+      end
+      """
+
+      Igniter.update_elixir_file(igniter, "config/runtime.exs", fn zipper ->
+        if zipper |> Sourceror.Zipper.topmost_root() |> Macro.to_string() =~ "SOOT_DEVICE_PORT" do
+          {:ok, zipper}
+        else
+          {:ok, Igniter.Code.Common.add_code(zipper, code)}
+        end
+      end)
+    end
+
+    defp endpoint_module(igniter) do
+      {igniter, router} = Igniter.Libs.Phoenix.select_router(igniter)
+
+      case router && Igniter.Libs.Phoenix.endpoints_for_router(igniter, router) do
+        {igniter, [endpoint | _]} -> {igniter, endpoint}
+        _ -> {igniter, Igniter.Libs.Phoenix.web_module_name(igniter, "Endpoint")}
+      end
     end
 
     defp set_runtime_env(igniter, app, key_path, default, env_var) do
@@ -673,72 +667,44 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
-    # When `registration_enabled?` flips to false, AshAuthentication's
-    # magic-link verifier requires `:sign_in_with_magic_link` to be a
-    # `:read` action — the upsert-on-sign-in `:create` action is
-    # tagged as registration. The block below is the verbatim shape
-    # `mix ash_authentication.add_strategy magic_link` emits; we
-    # swap it for the verifier's suggested `:read` form. The
-    # remember_me change drops out (it's tied to the create action's
-    # upsert path); operators who want remember_me with disabled
-    # registration configure it on a separate `password` strategy
-    # or via the `remember_me :remember_me` add-on (already in the
-    # User template).
-    @sign_in_with_magic_link_create_block """
-        create :sign_in_with_magic_link do
-          description "Sign in or register a user with magic link."
+    # With `registration_enabled? false`, AshAuthentication's verifier
+    # requires `:sign_in_with_magic_link` to be a `:read` action; the
+    # generated one is the upsert-on-sign-in `:create`. Swap the whole
+    # `create :sign_in_with_magic_link do ... end` block for the read
+    # form the verifier asks for. The block is found by its opening
+    # line and the `end` at the same indentation, so it does not
+    # depend on what ash_authentication's generator puts inside it.
+    @sign_in_create_block ~r/^([ \t]*)create :sign_in_with_magic_link do\n.*?\n\1end$/ms
 
-          argument :token, :string do
-            description "The token from the magic link that was sent to the user"
-            allow_nil? false
-          end
+    @sign_in_read_block """
+    read :sign_in_with_magic_link do
+      description "Sign in a user with magic link."
 
-          argument :remember_me, :boolean do
-            description "Whether to generate a remember me token"
-            allow_nil? true
-          end
+      argument :token, :string do
+        description "The token from the magic link that was sent to the user"
+        allow_nil? false
+        sensitive? true
+      end
 
-          upsert? true
-          upsert_identity :unique_email
-          upsert_fields [:email]
+      # Uses the information from the token to sign in the user
+      prepare AshAuthentication.Strategy.MagicLink.SignInPreparation
 
-          # Uses the information from the token to create or sign in the user
-          change AshAuthentication.Strategy.MagicLink.SignInChange
-
-          change {AshAuthentication.Strategy.RememberMe.MaybeGenerateTokenChange,
-                  strategy_name: :remember_me}
-
-          metadata :token, :string do
-            allow_nil? false
-          end
-        end\
-    """
-
-    @sign_in_with_magic_link_read_block """
-        read :sign_in_with_magic_link do
-          description "Sign in a user with magic link."
-
-          argument :token, :string do
-            description "The token from the magic link that was sent to the user"
-            allow_nil? false
-          end
-
-          # Uses the information from the token to sign in the user
-          prepare AshAuthentication.Strategy.MagicLink.SignInPreparation
-
-          metadata :token, :string do
-            allow_nil? false
-          end
-        end\
+      metadata :token, :string do
+        allow_nil? false
+      end
+    end\
     """
 
     @doc false
     def rewrite_sign_in_with_magic_link(content) do
-      String.replace(
-        content,
-        @sign_in_with_magic_link_create_block,
-        @sign_in_with_magic_link_read_block
-      )
+      Regex.replace(@sign_in_create_block, content, fn _whole, indent ->
+        @sign_in_read_block
+        |> String.split("\n")
+        |> Enum.map_join("\n", fn
+          "" -> ""
+          line -> indent <> line
+        end)
+      end)
     end
 
     # Removes the `register_path:` option from the `sign_in_route(...)`
@@ -779,20 +745,10 @@ if Code.ensure_loaded?(Igniter) do
         if options[:example] do
           """
 
-          Example resources were planted (--example, default ON):
+          Example resources (--example, on by default):
 
             * lib/<app>/telemetry/outdoor_temperature.ex   sensor stream
-            * lib/<app>/devices/device_shadow.ex           shadow resource
-              (weather_enabled / weather_interval_s / label)
-
-          `mix soot.seed --demo` will run after `mix ash.setup` to
-          create the default tenant, an admin user, and 5
-          unprovisioned devices with pre-populated shadow desired
-          state.
-
-          Pass `--no-example` to skip the example resources and the
-          demo fixtures (a default tenant + admin user are still
-          seeded via `mix soot.seed`).
+            * lib/<app>/devices/device_shadow.ex           MQTT shadow resource
           """
         else
           ""
@@ -800,46 +756,34 @@ if Code.ensure_loaded?(Igniter) do
 
       auth_strategy = options[:auth_strategy] || @default_auth_strategy
 
-      igniter =
-        Igniter.add_notice(igniter, """
-        Soot installed.
-        #{example_lines}
-        Next steps:
+      Igniter.add_notice(igniter, """
+      Soot installed.
+      #{example_lines}
+      Next steps (Postgres must be reachable as configured in config/dev.exs):
 
-          mix ash.setup           # apply migrations + extension setup
-          mix phx.server
+        mix ash.setup                      # create the database, run migrations
+        mix ash_pki.init --out priv/pki    # CA hierarchy + server certificate
+        mix soot.seed --demo               # tenant, admin user, demo devices
+        mix phx.server
 
-        Auth strategy: #{auth_strategy} (override with
-        `--auth-strategy <name>` on `mix soot.install`). The default
-        magic-link flow uses the dev Swoosh mailer, so look in the
-        `/dev/mailbox` LiveView for the sign-in email.
+      Sign in at /sign-in (auth strategy: #{auth_strategy}). With the
+      default magic-link flow the email shows up in /dev/mailbox.
+      The admin UI is at /admin.
 
-        Device-facing endpoints are mounted under the :device_mtls
-        pipeline in your router. Admin LiveViews are at /admin.
+      Devices talk to /enroll, /ingest and /.well-known/soot/contract
+      over mutual TLS. Once priv/pki/server_chain.pem exists the app
+      also listens on https://localhost:4443 for them
+      (SOOT_DEVICE_PORT, SOOT_TLS_CERT, SOOT_TLS_KEY, SOOT_TLS_CA).
 
-        Broker connection (in config/runtime.exs) reads from env:
-          SOOT_BROKER_URL    default ssl://localhost:8883
-          SOOT_BROKER_CA     default priv/pki/trust_bundle.pem
-          SOOT_BROKER_CERT   default priv/pki/server_chain.pem
-          SOOT_BROKER_KEY    default priv/pki/server_key.pem
+      Telemetry needs ClickHouse tables and devices need a contract
+      bundle; the README of the soot repository has the commands
+      (`mix soot_telemetry.migrate`, `mix soot.contracts.build`,
+      `mix soot.broker.gen_config`).
 
-        ClickHouse connection (in config/runtime.exs) reads from env:
-          SOOT_CH_URL        default http://localhost:8123
-          SOOT_CH_USER       default default
-          SOOT_CH_PASSWORD   default ""
-
-        After `mix soot.broker.gen_config`, push the rendered EMQX
-        bundle with:
-
-          mix soot.broker.push_emqx --url http://localhost:18083 \\
-              --api-key $EMQX_API_KEY --api-secret $EMQX_API_SECRET
-        """)
-
-      if options[:example] do
-        Igniter.delay_task(igniter, "soot.seed", ["--demo"])
-      else
-        Igniter.delay_task(igniter, "soot.seed")
-      end
+      Also read from the environment in config/runtime.exs:
+        SOOT_BROKER_URL / _CA / _CERT / _KEY   MQTT broker connection
+        SOOT_CH_URL / _DATABASE / _USER / _PASSWORD   ClickHouse connection
+      """)
     end
   end
 else
@@ -851,7 +795,7 @@ else
 
     def run(_argv) do
       Mix.shell().error("""
-      The task `soot.install` requires igniter. Add `{:igniter, "~> 0.6"}`
+      The task `soot.install` requires igniter. Add `{:igniter, "~> 0.9"}`
       to your project deps and try again, or invoke via:
 
           mix igniter.install soot
