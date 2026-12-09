@@ -12,6 +12,21 @@ Nothing has been released since 0.1.0; the package is used from GitHub
 are created with `mix igniter.new ... --install soot` (`mix
 soot.install`).
 
+### Added — admin UI that shows the data and acts on it
+- `mix soot.install` now generates (through `soot_admin.install`) a
+  telemetry page that reads the latest rows of every stream from
+  ClickHouse, a page per device, and controls to quarantine,
+  unquarantine and retire a device, revoke a certificate and pause or
+  resume a stream. See the `soot_admin` CHANGELOG, also for how an
+  existing generated project gets them.
+- `docs/RPI3A-GUIDE.md`: step 6 spells out the sign-in (magic link in
+  `/dev/mailbox`), step 10 says what to look at in the admin UI once
+  the Pi uploads and what Quarantine, Retire and Pause do to it.
+- `scripts/integration_e2e.sh` `device-flow` ends by loading
+  `/admin/telemetry` and the device's page as the signed-in admin and
+  checking they show the uploaded rows and the operational device.
+- The generated `phoenix_test` admin suite also mounts a device page.
+
 ### Added
 - `mix soot.install`, the composing igniter installer. On top of the
   per-library installers it generates the example MQTT resources

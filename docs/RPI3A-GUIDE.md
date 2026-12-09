@@ -146,9 +146,20 @@ mix phx.server
 
 Two listeners are now up:
 
-* `http://localhost:4000` for you. Sign in at `/sign-in` as
-  `admin@example.com`; the magic-link email is at `/dev/mailbox`.
-  The admin UI is at `/admin`.
+* `http://localhost:4000` for you, with the admin UI at `/admin`.
+  There are no passwords; you sign in with a link sent by email, and
+  in development the email goes to a mailbox page instead of a mail
+  server:
+
+  1. open `http://localhost:4000/sign-in`, enter `admin@example.com`
+     (the user `mix soot.seed --demo` created) and press the button;
+  2. open `http://localhost:4000/dev/mailbox`, open the "Your login
+     link" message and follow its link;
+  3. press "Sign in" on the page it leads to, then go to
+     `http://localhost:4000/admin`.
+
+  Only `admin@example.com` gets a link; for any other address the form
+  answers the same way and sends nothing.
 * `https://<SERVER_IP>:4443` for devices. It requires a client
   certificate.
 
@@ -284,7 +295,27 @@ ch "SELECT count() FROM telemetry_cpu"
 ch "SELECT ts, device_id, sequence, load_1m FROM telemetry_cpu ORDER BY ts DESC LIMIT 5 FORMAT PrettyCompact"
 ```
 
-The same is visible in the admin UI at `http://localhost:4000/admin`.
+The same is in the admin UI, signed in as in step 6:
+
+* `http://localhost:4000/admin/devices` lists the five demo devices.
+  `DEMO-0001` turns from `bootstrapped` to `operational` when the Pi
+  has enrolled (reload the page to see it). Its serial is a link.
+* The device's page shows its state, the bootstrap certificate it was
+  built with and the operational certificate it was issued, one ingest
+  session per stream with the time and size of the last upload, and
+  the latest ten rows of each stream. It reads again every five
+  seconds, so leave it open and the first batch appears by itself.
+* `http://localhost:4000/admin/telemetry` shows every stream with its
+  row count, the time of the newest row and the latest fifty rows,
+  newest first, also refreshed every five seconds. Before the first
+  upload each stream says "No rows yet".
+
+The device's page is also where you act on it. Quarantine makes the
+backend refuse its uploads (`403 device_not_operational`) until you
+press Unquarantine; Retire revokes its certificates for good, and asks
+first. On the telemetry page, Pause makes the backend refuse uploads to
+that one stream until you press Resume. The Pi keeps what it could not
+deliver and sends it once it is let in again.
 
 On the Pi (`ssh nerves.local`, or the address your router gave it):
 

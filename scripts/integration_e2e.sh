@@ -30,6 +30,8 @@
 #                  certificate, shadow and command round trips, what a
 #                  second device's certificate can and cannot do; then
 #                  restart the backend and check what must survive it
+#                  and that the admin UI shows the uploaded rows and
+#                  the device's page
 #   gen-device     mix igniter.new my_device --with nerves.new
 #                  --install soot_device@..., then its host test suite
 #   build-firmware MIX_TARGET=qemu_aarch64 mix firmware
@@ -585,6 +587,43 @@ stage_device_flow() {
   await_backend_mqtt
 
   run_device after-restart
+
+  check_admin_shows_device "http://localhost:$SOOT_E2E_BACKEND_PORT" "$serial"
+}
+
+# What the operator sees once a device has uploaded: the telemetry page
+# lists the rows read from ClickHouse with the device's serial, and the
+# device's own page shows it operational with its uploads. Uses the
+# session `check_magic_link_sign_in` left behind when the backend was
+# (re)started.
+check_admin_shows_device() {
+  local base="$1" serial="$2" jar="$TMP/signin.cookies" page="$TMP/admin.html" code id rows
+
+  code="$(curl -s -b "$jar" -o "$page" -w '%{http_code}' "$base/admin/telemetry")"
+  [[ "$code" == 200 ]] || fail "GET /admin/telemetry as the signed-in admin answered $code"
+  grep -q 'id="soot-telemetry-stream-outdoor_temperature-rows"' "$page" \
+    || fail "/admin/telemetry shows no rows for the outdoor_temperature stream the device uploaded to"
+  grep -q "$serial" "$page" || fail "/admin/telemetry does not name $serial next to its rows"
+  if grep -q 'role="alert"' "$page"; then
+    fail "/admin/telemetry reports an error reading a stream from ClickHouse"
+  fi
+
+  rows="$(tr -d '\n' < "$page" | grep -o 'id="soot-telemetry-stream-outdoor_temperature-count"[^>]*>[^<]*' | grep -o '[0-9]\+' | tail -1)"
+  [[ "${rows:-0}" -ge 1 ]] || fail "/admin/telemetry counts '${rows:-}' rows in outdoor_temperature, expected at least 1"
+
+  id="$(psql_value "SELECT id FROM devices WHERE serial = '$serial'")"
+  code="$(curl -s -b "$jar" -o "$page" -w '%{http_code}' "$base/admin/devices/$id")"
+  [[ "$code" == 200 ]] || fail "GET /admin/devices/$id answered $code"
+  tr -d '\n' < "$page" | grep -q 'id="soot-device-state"[^>]*>[[:space:]]*operational' \
+    || fail "the device page of $serial does not show it operational"
+  grep -q 'id="soot-device-certificate-operational"' "$page" \
+    || fail "the device page of $serial does not list its operational certificate"
+  grep -q 'id="soot-device-sessions"' "$page" \
+    || fail "the device page of $serial lists no ingest sessions"
+  grep -q 'id="soot-action-device-quarantine-' "$page" \
+    || fail "the device page of $serial has no Quarantine control"
+
+  log "admin UI: /admin/telemetry shows $rows outdoor_temperature rows of $serial from ClickHouse; its device page shows it operational with certificate, sessions and controls"
 }
 
 # --------------------------------------------------------------------

@@ -91,7 +91,13 @@ The app now serves:
   `admin@example.com`; in dev the email is at
   `http://localhost:4000/dev/mailbox`. Public registration is off:
   users are created by `mix soot.seed` or by an existing admin.
-* `http://localhost:4000/admin`, the admin UI, for signed-in admins.
+* `http://localhost:4000/admin`, the admin UI, for signed-in admins:
+  the fleet tables, `/admin/telemetry` with the rows arriving in
+  ClickHouse per stream (refreshed every five seconds), and a page per
+  device (state, certificates, uploads, latest rows) reached from its
+  serial. Its controls quarantine, unquarantine and retire a device,
+  revoke a certificate and pause or resume a stream, as the signed-in
+  user. See the [`soot_admin` README](https://github.com/soot-iot/soot_admin).
 * `https://localhost:4443`, the same endpoint over TLS, asking for a
   client certificate. `/enroll`, `/ingest/<stream>` and
   `/.well-known/soot/contract` only answer there, to a certificate
@@ -360,7 +366,7 @@ SKIP_FIRMWARE=1 ./scripts/integration_e2e.sh all
 | `backend-tests` | `mix soot.gen.phoenix_test` and the generated project's test suite |
 | `start-backend` | the app boots; the device listener refuses a client without a certificate; `/broker/auth` needs its secret; `/crl` serves a CRL signed by the intermediate CA; the seeded admin signs in by magic link (taken from `/dev/mailbox`) and `/admin` renders |
 | `broker-setup` | the broker takes the generated configuration. EMQX: `emqx ctl conf load` of `emqx_auth.hocon` (mutual TLS listener trusting the fleet's CA), `ash_mqtt.push.emqx_auth` pointing at the running backend's `/broker/auth`, `soot.broker.push_emqx`, the backend's user in the built-in database. Mosquitto: the generated `mosquitto.conf` and ACL. Then the backend, started before the broker would let it in, connects by itself |
-| `device-flow` | `soot_device_protocol`, started as one supervisor: enrolls with a seeded bootstrap certificate and token; verifies the contract bundle; its certificate's CRL distribution point serves a CRL; uploads an immediate stream and a Mobius-backed batch stream with its Arrow encoder and the rows are read back from ClickHouse; connects to the broker the bundle names with its operational certificate; its shadow report lands in `device_shadows` in Postgres; a desired state set with `SootCore.Shadows.put_desired` as the seeded admin reaches it, and the delta while it has not applied it; it answers a `ping` sent with `MyIot.Mqtt.send_command`; the token cannot be reused. A second enrolled device's certificate: on EMQX refused under the first device's client id, under another tenant's username, and (a bootstrap certificate) altogether, and as itself confined to its own topics; on Mosquitto admitted under any client id but blocked from every topic that does not carry its own device id. Then the backend is restarted: a device that lost its sequence counters has its next row stored once, above the earlier high-water mark; shadow state is still there and commands work again |
+| `device-flow` | `soot_device_protocol`, started as one supervisor: enrolls with a seeded bootstrap certificate and token; verifies the contract bundle; its certificate's CRL distribution point serves a CRL; uploads an immediate stream and a Mobius-backed batch stream with its Arrow encoder and the rows are read back from ClickHouse; connects to the broker the bundle names with its operational certificate; its shadow report lands in `device_shadows` in Postgres; a desired state set with `SootCore.Shadows.put_desired` as the seeded admin reaches it, and the delta while it has not applied it; it answers a `ping` sent with `MyIot.Mqtt.send_command`; the token cannot be reused. A second enrolled device's certificate: on EMQX refused under the first device's client id, under another tenant's username, and (a bootstrap certificate) altogether, and as itself confined to its own topics; on Mosquitto admitted under any client id but blocked from every topic that does not carry its own device id. Then the backend is restarted: a device that lost its sequence counters has its next row stored once, above the earlier high-water mark; shadow state is still there and commands work again; finally the signed-in admin's `/admin/telemetry` shows the uploaded rows with the device's serial and `/admin/devices/<id>` shows the device operational with its certificate, ingest sessions and controls |
 | `gen-device` | the device Quickstart below, and the generated device project's host tests |
 | `build-firmware` | `mix firmware` for `qemu_aarch64` |
 

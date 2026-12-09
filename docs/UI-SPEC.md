@@ -299,6 +299,7 @@ defmodule MyIotWeb.Router do
       on_mount: [{MyIotWeb.LiveUserAuth, :live_user_required}] do
       live "/", Admin.OverviewLive, :index
       live "/devices", Admin.DevicesLive, :index
+      live "/devices/:id", Admin.DeviceLive, :show
       live "/enrollment", Admin.EnrollmentLive, :index
       live "/certificates", Admin.CertificatesLive, :index
       live "/telemetry", Admin.TelemetryLive, :index
@@ -407,10 +408,10 @@ catalog (see below) so adding a new admin tab is a single-file change.
 
 ### Pages
 
-Each admin tab is a `LiveView` that hosts one Cinder component from
-`soot_admin`. The generated LiveViews are intentionally thin — fewer
-than 60 lines each — so the operator can read them and understand what
-to change:
+Each admin page is a `LiveView` built from `soot_admin` components.
+The generated LiveViews are intentionally thin (the largest is about
+70 lines) so the operator can read them and understand what to change.
+A table page is a mount and a render:
 
 ```elixir
 defmodule MyIotWeb.Admin.DevicesLive do
@@ -423,16 +424,34 @@ defmodule MyIotWeb.Admin.DevicesLive do
 
   def render(assigns) do
     ~H"""
-    <.admin_layout active={:devices}>
-      <SootAdmin.DeviceTable.table actor={@current_user} />
+    <.admin_layout active={:devices} current_user={@current_user}>
+      <SootAdmin.DeviceTable.table actor={@current_user} detail_path="/admin/devices" />
     </.admin_layout>
     """
   end
 end
 ```
 
-`OverviewLive` is the one custom LiveView — a small dashboard with
-counts (`Devices.list_devices/0` aggregations) and the most recent
+Three pages do more than list:
+
+- `TelemetryLive` (`/admin/telemetry`) shows the data coming in: per
+  registered stream the row count, the newest row's time and the
+  latest 50 rows read from ClickHouse (`SootAdmin.TelemetryFeed`, on
+  top of `SootTelemetry.ClickHouse.Reader`), filterable by device, with
+  Pause / Resume per stream. It reloads every five seconds.
+- `DeviceLive` (`/admin/devices/:id`, reached from a serial anywhere in
+  the UI) shows one device: attributes and state, its certificates, its
+  ingest sessions, its latest rows per stream
+  (`SootAdmin.DeviceDetail`), with Quarantine / Unquarantine / Retire
+  and Revoke per certificate. It reloads every five seconds too.
+- `CertificatesLive` has Revoke on each active certificate.
+
+The controls (`SootAdmin.Actions`) call the existing resource actions
+with the signed-in user as actor; Retire and Revoke ask for
+confirmation first. Telemetry rows are read as the signed-in user and
+only for that user's tenant.
+
+`OverviewLive` is a small dashboard with counts and the most recent
 ingest sessions. It is intended as a hook for the operator to extend
 with their own metrics.
 

@@ -40,7 +40,8 @@ defmodule MyAppWeb.Integration.AdminTest do
     |> assert_has("nav", text: "Soot Admin")
   end
 
-  for path <- ~w(/admin/devices /admin/enrollment /admin/certificates /admin/telemetry /admin/segments) do
+  for path <- ~w(/admin/devices /admin/enrollment /admin/certificates /admin/telemetry /admin/segments
+                 /admin/devices/00000000-0000-4000-8000-000000000000) do
     test "GET #{path} renders", %{conn: conn} do
       conn
       |> visit(unquote(path))
