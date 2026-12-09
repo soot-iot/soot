@@ -110,26 +110,34 @@ The app now serves:
   keep pointing at the plain HTTP endpoint.
 
 Two more steps before a device has something to send telemetry to
-(MQTT has its own section, "MQTT broker", below). The module names are
-the ones the installer generated; adjust them when you add streams or
-MQTT resources.
+(MQTT has its own section, "MQTT broker", below). Neither needs module
+names: they work on what `config/config.exs` lists and the
+application's Ash domains declare.
 
 ```sh
-# 1. ClickHouse tables for the telemetry streams listed in config/config.exs
-mix soot_telemetry.migrate
+# 1. ClickHouse: a table per telemetry stream (config :soot_telemetry,
+#    streams:), then the segments that roll them up (config
+#    :soot_segments, segments:). The same as running
+#    `mix soot_telemetry.migrate` and `mix soot_segments.migrate`.
+mix soot.clickhouse.migrate
 
 # 2. The contract bundle devices fetch: broker address, topics, commands,
 #    shadow, stream schemas, trust chain
-mix soot.contracts.build --signing-ca intermediate \
-    --mqtt MyIot.Devices.DeviceShadow --mqtt MyIot.Devices.DeviceCommands \
-    --stream MyIot.Telemetry.Cpu --stream MyIot.Telemetry.Memory \
-    --stream MyIot.Telemetry.Disk --stream MyIot.Telemetry.OutdoorTemperature
+mix soot.contracts.build --signing-ca intermediate
 ```
+
+Both ClickHouse tasks can be run at any time and report `up to date`
+when there is nothing to do. With `--example` (the default) the
+installer generates one segment, `<App>.Segments.CpuFiveMinute`: a
+five-minute rollup of the `cpu` stream per device, in the table
+`segment_cpu_five_minute_v1`. `mix soot.contracts.build` prints the
+streams and MQTT resources it bundled; `--stream` and `--mqtt` name
+others.
 
 The app reads its ClickHouse connection from `SOOT_CH_URL` (default
 `http://localhost:8123`), `SOOT_CH_DATABASE` (`default`),
-`SOOT_CH_USER` (`default`) and `SOOT_CH_PASSWORD`; `mix
-soot_telemetry.migrate` uses the same settings. The bundle names the
+`SOOT_CH_USER` (`default`) and `SOOT_CH_PASSWORD`; the migration tasks
+use the same settings. The bundle names the
 broker devices connect to from `SOOT_BROKER_HOST` (`localhost`) and
 `SOOT_BROKER_PORT` (`8883`).
 
@@ -362,11 +370,11 @@ SKIP_FIRMWARE=1 ./scripts/integration_e2e.sh all
 |---|---|
 | `setup` | Postgres, ClickHouse and the broker start (`docker compose`) |
 | `gen-backend` | the Quickstart's `mix igniter.new ... --install soot` works from nothing and the result compiles without warnings |
-| `seed` | `ash.setup` (two migrations, `install_soot` and its extensions), `ash_pki.init`, `soot.seed --demo`, `soot_telemetry.migrate`, a broker certificate from `ash_pki.gen.cert`, `soot.contracts.build` (the bundle carries `broker.json` and the `ping` command), `soot.broker.gen_config` and `ash_mqtt.gen.emqx_auth` all run against real services |
+| `seed` | `ash.setup` (two migrations, `install_soot` and its extensions), `ash_pki.init`, `soot.seed --demo`, `soot_telemetry.migrate`, `soot_segments.migrate` (and a second run that reports `up to date`), a broker certificate from `ash_pki.gen.cert`, `soot.contracts.build` (the bundle carries `broker.json` and the `ping` command), `soot.broker.gen_config` and `ash_mqtt.gen.emqx_auth` all run against real services |
 | `backend-tests` | `mix soot.gen.phoenix_test` and the generated project's test suite |
 | `start-backend` | the app boots; the device listener refuses a client without a certificate; `/broker/auth` needs its secret; `/crl` serves a CRL signed by the intermediate CA; the seeded admin signs in by magic link (taken from `/dev/mailbox`) and `/admin` renders |
 | `broker-setup` | the broker takes the generated configuration. EMQX: `emqx ctl conf load` of `emqx_auth.hocon` (mutual TLS listener trusting the fleet's CA), `ash_mqtt.push.emqx_auth` pointing at the running backend's `/broker/auth`, `soot.broker.push_emqx`, the backend's user in the built-in database. Mosquitto: the generated `mosquitto.conf` and ACL. Then the backend, started before the broker would let it in, connects by itself |
-| `device-flow` | `soot_device_protocol`, started as one supervisor: enrolls with a seeded bootstrap certificate and token; verifies the contract bundle; its certificate's CRL distribution point serves a CRL; uploads an immediate stream and a Mobius-backed batch stream with its Arrow encoder and the rows are read back from ClickHouse; connects to the broker the bundle names with its operational certificate; its shadow report lands in `device_shadows` in Postgres; a desired state set with `SootCore.Shadows.put_desired` as the seeded admin reaches it, and the delta while it has not applied it; it answers a `ping` sent with `MyIot.Mqtt.send_command`; the token cannot be reused. A second enrolled device's certificate: on EMQX refused under the first device's client id, under another tenant's username, and (a bootstrap certificate) altogether, and as itself confined to its own topics; on Mosquitto admitted under any client id but blocked from every topic that does not carry its own device id. Then the backend is restarted: a device that lost its sequence counters has its next row stored once, above the earlier high-water mark; shadow state is still there and commands work again; finally the signed-in admin's `/admin/telemetry` shows the uploaded rows with the device's serial and `/admin/devices/<id>` shows the device operational with its certificate, ingest sessions and controls |
+| `device-flow` | `soot_device_protocol`, started as one supervisor: enrolls with a seeded bootstrap certificate and token; verifies the contract bundle; its certificate's CRL distribution point serves a CRL; uploads an immediate stream and a Mobius-backed batch stream with its Arrow encoder and the rows are read back from ClickHouse; the generated cpu segment has rolled up every row of `telemetry_cpu`; connects to the broker the bundle names with its operational certificate; its shadow report lands in `device_shadows` in Postgres; a desired state set with `SootCore.Shadows.put_desired` as the seeded admin reaches it, and the delta while it has not applied it; it answers a `ping` sent with `MyIot.Mqtt.send_command`; the token cannot be reused. A second enrolled device's certificate: on EMQX refused under the first device's client id, under another tenant's username, and (a bootstrap certificate) altogether, and as itself confined to its own topics; on Mosquitto admitted under any client id but blocked from every topic that does not carry its own device id. Then the backend is restarted: a device that lost its sequence counters has its next row stored once, above the earlier high-water mark; shadow state is still there and commands work again; finally the signed-in admin's `/admin/telemetry` shows the uploaded rows with the device's serial and `/admin/devices/<id>` shows the device operational with its certificate, ingest sessions and controls |
 | `gen-device` | the device Quickstart below, and the generated device project's host tests |
 | `build-firmware` | `mix firmware` for `qemu_aarch64` |
 
@@ -429,7 +437,8 @@ DSL and for how to point it at a backend.
 | New or revoked device certificate, new tenant, new device | nothing; these are rows |
 | Topic, action, command or shadow declaration | list a new resource under `config :my_iot, MyIot.Mqtt, resources:`, `mix soot.broker.gen_config` (and load it into the broker), `mix soot.contracts.build`, restart |
 | Telemetry stream added or its fields changed | list it under `config :soot_telemetry, streams:`, `mix soot_telemetry.migrate`, `mix soot.contracts.build`, restart |
-| Segment definition | `mix soot_segments.gen_migrations` and apply; `mix soot_segments.gen_backfill` if history is needed |
+| Segment added or its definition changed | list a new one under `config :soot_segments, segments:`, `mix soot_segments.migrate`. A changed definition becomes a new version with its own table (`..._v2`), filled from the rows already in the stream's table; `--drop-old-views` stops the old version collecting |
+| Segment paused, resumed or retired (`SegmentRow` actions, admin UI) | `mix soot_segments.migrate` drops or re-creates its view |
 | CA rotated | `mix soot.contracts.build` (sign with the old CA a bundle that lists both, then switch), the broker's `cacertfile` |
 | Certificate revoked | `AshPki.revocation_list().publish/2` (the HTTP endpoints refuse it at once without that) |
 | A new Postgres-backed resource | list it in one of your domains, `mix ash.codegen <name>`, `mix ash.migrate` |
@@ -454,6 +463,11 @@ Things to know before production:
   their defaults point at `localhost`.
 * `mix soot_telemetry.migrate` only adds (tables, columns, TTL); a
   removed or retyped column is reported and left to you.
+* `mix soot_segments.migrate` fills a new segment from its stream's
+  table and says whether it could do so exactly. On a table that is
+  written to without pause, or on replicated ClickHouse, it may not be
+  able to; the [`soot_segments` README](https://github.com/soot-iot/soot_segments)
+  lists the cases.
 * [`docs/SCALING.md`](docs/SCALING.md) lists the single-node limits.
 
 ## Working on this repository

@@ -785,6 +785,20 @@ defmodule Mix.Tasks.Soot.InstallTest do
       assert diff(result, only: "config/config.exs") =~ "Test.Devices"
     end
 
+    test "generates a segment over the cpu stream and lists it for the migration",
+         %{result: result} do
+      assert_creates(result, "lib/test/segments/cpu_five_minute.ex")
+
+      segment = diff(result, only: "lib/test/segments/cpu_five_minute.ex")
+      assert segment =~ "use SootSegments.Segment.Definition"
+      assert segment =~ "source_stream Test.Telemetry.Cpu"
+      assert segment =~ "granularity :five_minute"
+      assert segment =~ "metric :load_1m_p95, :quantile, column: :load_1m, q: 0.95"
+
+      assert diff(result, only: "config/config.exs") =~
+               "segments: [Test.Segments.CpuFiveMinute]"
+    end
+
     test "generates none of it when --no-example is passed" do
       result =
         test_project(files: %{})
@@ -793,6 +807,8 @@ defmodule Mix.Tasks.Soot.InstallTest do
       refute_creates(result, "lib/test/devices/device_shadow.ex")
       refute_creates(result, "lib/test/devices/device_commands.ex")
       refute_creates(result, "lib/test/devices.ex")
+      refute_creates(result, "lib/test/segments/cpu_five_minute.ex")
+      assert diff(result, only: "config/config.exs") =~ "segments: []"
       assert diff(result, only: "config/config.exs") =~ "config :test, Test.Mqtt, resources: []"
     end
   end

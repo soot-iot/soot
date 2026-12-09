@@ -77,7 +77,7 @@
   "soot_admin": {:git, "https://github.com/soot-iot/soot_admin.git", "d045ba0b61909e393d81b21085f6c20aefa6f299", [branch: "main"]},
   "soot_contracts": {:git, "https://github.com/soot-iot/soot_contracts.git", "5aa11678c71d63435f3c9eff5e4012c6b6c25f41", [branch: "main"]},
   "soot_core": {:git, "https://github.com/soot-iot/soot_core.git", "635f5988c15fbef87826bb795a64f28c90856dda", [branch: "main"]},
-  "soot_segments": {:git, "https://github.com/soot-iot/soot_segments.git", "228245a6eee315f913de71282a806bdeceac61a8", [branch: "main"]},
+  "soot_segments": {:git, "https://github.com/soot-iot/soot_segments.git", "cc78d5666b61969f6a6e00ef651d14cfffa382be", [branch: "main"]},
   "soot_telemetry": {:git, "https://github.com/soot-iot/soot_telemetry.git", "15cfa626a801d542f001a0ef1ef7c96fbdf676f9", [branch: "main"]},
   "sourceror": {:hex, :sourceror, "1.13.0", "96bec2d8e5b183979fb70bd4d461b69db47fdc90871da599fababe76f7dae493", [:mix], [], "hexpm", "d72dd66dd2b82cc8e818b54ba0ab2ef0314c83ffcf231b1ad2ade00fa2ee3375"},
   "spark": {:hex, :spark, "2.7.12", "f5a590f60f0575a9caeb7813c0233ab92bb3f3110ee53d87943ff4c71f9ce140", [:mix], [{:igniter, ">= 0.3.64 and < 1.0.0-0", [hex: :igniter, repo: "hexpm", optional: true]}, {:jason, "~> 1.4", [hex: :jason, repo: "hexpm", optional: true]}, {:sourceror, "~> 1.2", [hex: :sourceror, repo: "hexpm", optional: true]}], "hexpm", "f0a7f7965ed7b88793f3d5c5eee8ac324ef3367bdff4acad9ea3c3f47b5e9fc8"},

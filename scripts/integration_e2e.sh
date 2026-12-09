@@ -14,7 +14,8 @@
 #   setup          docker compose up (postgres, clickhouse, broker)
 #   gen-backend    mix igniter.new my_iot --with phx.new --install gettext@1.0.2,soot@...
 #   seed           ash.setup, ash_pki.init, soot.seed --demo,
-#                  soot_telemetry.migrate (ClickHouse tables), a server
+#                  soot_telemetry.migrate (ClickHouse tables),
+#                  soot_segments.migrate (the cpu rollup), a server
 #                  certificate for the broker, soot.contracts.build,
 #                  soot.broker.gen_config, ash_mqtt.gen.emqx_auth
 #   backend-tests  mix soot.gen.phoenix_test + mix test in the generated app
@@ -144,7 +145,6 @@ MQTT_RESOURCES=(MyIot.Devices.DeviceShadow MyIot.Devices.DeviceCommands)
 log()  { printf '[soot-e2e %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 fail() { log "FAIL: $*"; exit 1; }
 
-stream_args() { printf -- '--stream %s ' "${STREAMS[@]}"; }
 mqtt_args()   { printf -- "$1 %s " "${MQTT_RESOURCES[@]}"; }
 
 # Evaluate Elixir in the running backend and print the result.
@@ -265,6 +265,15 @@ stage_seed() {
   [[ "$(clickhouse_client -q "SELECT count() FROM system.tables WHERE database = '$CH_DATABASE' AND name LIKE 'telemetry_%'")" == "${#STREAMS[@]}" ]] \
     || fail "mix soot_telemetry.migrate did not create the ${#STREAMS[@]} telemetry tables in ClickHouse database $CH_DATABASE"
 
+  # The generated segment over the cpu stream: its table and view,
+  # before any telemetry exists.
+  log "mix soot_segments.migrate"
+  mix soot_segments.migrate
+  [[ "$(clickhouse_client -q "SELECT count() FROM system.tables WHERE database = '$CH_DATABASE' AND name IN ('segment_cpu_five_minute_v1', 'segment_cpu_five_minute_v1_mv')")" == 2 ]] \
+    || fail "mix soot_segments.migrate did not create the cpu segment's table and view"
+  mix soot_segments.migrate | grep -q "up to date" \
+    || fail "a second mix soot_segments.migrate did not report the segment as up to date"
+
   # Devices verify the broker's certificate against the name the
   # contract bundle gives them, so it is issued for exactly that name.
   log "mix ash_pki.gen.cert: server certificate for the broker ($SOOT_BROKER_HOST)"
@@ -272,8 +281,13 @@ stage_seed() {
       --subject "/CN=$SOOT_BROKER_HOST" --san "dns:$SOOT_BROKER_HOST" --out priv/broker/certs
 
   log "mix soot.contracts.build"
-  # shellcheck disable=SC2046
-  mix soot.contracts.build --signing-ca intermediate $(mqtt_args --mqtt) $(stream_args)
+  # No --stream / --mqtt: the task bundles the configured streams and
+  # the MQTT resources of the application's domains.
+  mix soot.contracts.build --signing-ca intermediate
+  for stream in cpu memory disk outdoor_temperature; do
+    [[ -f "priv/contracts/current/streams/$stream.json" ]] \
+      || fail "the contract bundle built without --stream lacks streams/$stream.json"
+  done
   grep -q "\"port\": *$SOOT_BROKER_PORT" priv/contracts/current/broker.json \
     || fail "the contract bundle's broker.json does not name port $SOOT_BROKER_PORT: $(cat priv/contracts/current/broker.json 2>&1)"
   grep -q '"ping"' priv/contracts/current/commands.json \
@@ -576,6 +590,14 @@ stage_device_flow() {
   [[ "$sessions" -ge 2 ]] || fail "expected ingest sessions for two streams in Postgres, found $sessions"
 
   log "Postgres: $serial is operational, its shadow row holds the reported state, ingest sessions are on file"
+
+  # The segment's view rolled up every cpu row the device uploaded.
+  local cpu_rows cpu_rolled_up
+  cpu_rows="$(clickhouse_client -q "SELECT count() FROM telemetry_cpu")"
+  cpu_rolled_up="$(clickhouse_client -q "SELECT countMerge(samples_state) FROM segment_cpu_five_minute_v1")"
+  [[ "$cpu_rows" -gt 0 && "$cpu_rows" == "$cpu_rolled_up" ]] \
+    || fail "telemetry_cpu holds $cpu_rows rows, the cpu segment rolled up $cpu_rolled_up"
+  log "ClickHouse: the cpu segment holds all $cpu_rows rows of telemetry_cpu"
 
   # What has to survive a restart of the backend: the sequence
   # high-water marks (a device that starts numbering again must be told

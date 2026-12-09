@@ -140,19 +140,29 @@ openssl x509 -in priv/pki/device_listener.cert.pem -noout -ext subjectAltName
 (With a host name instead of an address, use `--san dns:<name>` and
 that name in every URL below.)
 
-### 5. Telemetry tables and the contract
+### 5. Telemetry tables, a rollup, and the contract
 
 ```sh
-mix soot_telemetry.migrate         # ClickHouse tables
+mix soot_telemetry.migrate         # ClickHouse tables, one per telemetry stream
+mix soot_segments.migrate          # rollups ("segments") on top of them
 
-mix soot.contracts.build --signing-ca intermediate \
-    --mqtt MyIot.Devices.DeviceShadow --mqtt MyIot.Devices.DeviceCommands \
-    --stream MyIot.Telemetry.Cpu --stream MyIot.Telemetry.Memory \
-    --stream MyIot.Telemetry.Disk --stream MyIot.Telemetry.OutdoorTemperature
+mix soot.contracts.build --signing-ca intermediate
 ```
 
+The first creates `telemetry_cpu`, `telemetry_memory`, `telemetry_disk`
+and `telemetry_outdoor_temperature` from the stream modules under
+`lib/my_iot/telemetry/`.
+
+The second creates the one segment the installer generated,
+`lib/my_iot/segments/cpu_five_minute.ex`: average and 95th percentile
+of the one-minute load per device in five-minute buckets, which
+ClickHouse keeps up to date as uploads arrive (a materialized view
+into the table `segment_cpu_five_minute_v1`). It prints `created table
+and view over telemetry_cpu`; run again, it prints `up to date`.
+
 The contract is what a device fetches after enrolling: which
-telemetry streams exist and what their columns are.
+telemetry streams exist and what their columns are. The task prints
+the streams and MQTT declarations it found in the project.
 
 ### 6. Start it
 
@@ -385,9 +395,23 @@ PGPASSWORD=postgres psql -h 127.0.0.1 -p 56432 -U postgres -d my_iot_dev \
 ch() { curl -s "http://localhost:58123/?user=soot&password=soot&database=telemetry" --data-binary "$1"; }
 ch "SELECT count() FROM telemetry_cpu"
 ch "SELECT ts, device_id, sequence, load_1m FROM telemetry_cpu ORDER BY ts DESC LIMIT 5 FORMAT PrettyCompact"
+
+# the segment from step 5: the same rows in five-minute buckets
+ch "SELECT bucket, device_id, countMerge(samples_state) AS samples,
+           round(avgMerge(load_1m_avg_state), 2) AS load_avg,
+           round(quantileTDigestMerge(0.95)(load_1m_p95_state), 2) AS load_p95
+    FROM segment_cpu_five_minute_v1
+    GROUP BY bucket, device_id ORDER BY bucket DESC LIMIT 5 FORMAT PrettyCompact"
 ```
 
-The same is in the admin UI, signed in as in step 6:
+`samples` summed over all buckets is the row count of `telemetry_cpu`.
+The columns of a segment table hold aggregation states, which is why
+they are read through `countMerge`, `avgMerge` and
+`quantileTDigestMerge`; `SootSegments.Query.sql(MyIot.Segments.CpuFiveMinute)`
+writes that query for you.
+
+The devices and the telemetry rows are also in the admin UI, signed in
+as in step 6:
 
 * `http://localhost:4000/admin/devices` lists the five demo devices.
   Yours turns from `bootstrapped` to `operational` when it has
@@ -487,7 +511,17 @@ burn the card again as well; for the host run, delete `host_data/`.
   describes the DSL, outage behaviour and health detection.
 * The matching stream declarations on the backend are under
   `lib/my_iot/telemetry/`. After changing one, run
-  `mix soot_telemetry.migrate` and `mix soot.contracts.build` again.
+  `mix soot_telemetry.migrate` and
+  `mix soot.contracts.build --signing-ca intermediate` again.
+* Segments are under `lib/my_iot/segments/` and listed in
+  `config/config.exs` (`config :soot_segments, segments: [...]`). Add a
+  metric to the generated one, or a module of your own to the list, and
+  run `mix soot_segments.migrate`: a new or changed segment gets a
+  table of its own and is filled from the rows already in the stream's
+  table, so it answers for the past as well. `mix soot.clickhouse.migrate`
+  runs the stream and the segment migration in one go. The
+  [`soot_segments` README](https://github.com/soot-iot/soot_segments)
+  has the DSL and what the backfill guarantees.
 * `mix test` in `my_device` runs the generated host tests against an
   in-process backend. The project also has a `qemu_aarch64` target and
   QEMU tests (`mix test --include qemu`) for running the firmware

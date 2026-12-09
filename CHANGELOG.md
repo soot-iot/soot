@@ -38,6 +38,24 @@ soot.install`).
 - The generated `phoenix_test` admin suite also mounts a device page.
 
 ### Added
+- `mix soot.install --example` generates a segment,
+  `<App>.Segments.CpuFiveMinute` (five-minute rollup of the `cpu`
+  stream per tenant and device: average and p95 of `load_1m`, sample
+  count), and lists it under `config :soot_segments, segments:`.
+- `mix soot.clickhouse.migrate` runs `mix soot_telemetry.migrate` and
+  then `mix soot_segments.migrate`. The README, the first-device guide
+  and the integration test use the new segment migration, and
+  `mix soot.contracts.build` without module names.
+
+  A project generated before this gets the segment by hand: stop the
+  server, `mix deps.update soot soot_core soot_telemetry soot_segments
+  soot_contracts soot_admin ash_pki ash_mqtt`, create
+  `lib/<app>/segments/cpu_five_minute.ex` (a module that does `use
+  SootSegments.Segment.Definition`; the installer's version is in
+  `lib/mix/tasks/soot.install.ex`), add `segments:
+  [<App>.Segments.CpuFiveMinute]` to `config :soot_segments` in
+  `config/config.exs`, and run `mix soot_segments.migrate`. It creates
+  the table and view and rolls up the rows already in `telemetry_cpu`.
 - `mix soot.install`, the composing igniter installer. On top of the
   per-library installers it generates the example MQTT resources
   (`--example`, default on: the domain `<App>.Devices` with a
