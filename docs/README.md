@@ -5,6 +5,9 @@ what is planned. Where a document and a library's own README or
 moduledocs disagree about an exact name or option, the library is
 right.
 
+To try the whole thing on hardware, start with the
+[Raspberry Pi 3 A+ guide](RPI3A-GUIDE.md).
+
 | Document | Covers | Status |
 |---|---|---|
 | [SPEC.md](SPEC.md) | Backend v0.1: principles, topology, the backend libraries, device-side architecture | Implemented |

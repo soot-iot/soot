@@ -387,6 +387,10 @@ left in `/tmp/soot_e2e/{my_iot,my_device}`.
 
 ## Device-side Quickstart (Nerves)
 
+For a complete walkthrough on real hardware, backend on your own
+machine and a Raspberry Pi 3 A+ enrolling with it over WiFi, see
+[docs/RPI3A-GUIDE.md](docs/RPI3A-GUIDE.md).
+
 ```sh
 mix archive.install hex igniter_new
 mix archive.install hex nerves_bootstrap
