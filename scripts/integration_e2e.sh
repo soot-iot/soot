@@ -269,8 +269,10 @@ stage_seed() {
   # none of it may be picked up by `git add`.
   [[ -f priv/pki/server_key.pem && -f priv/pki/devices/DEMO-0001/enrollment_token ]] \
     || fail "priv/pki lacks the server key or the demo devices' enrollment material"
-  [[ -z "$(git status --porcelain --untracked-files=all -- priv/pki)" ]] \
-    || fail "git sees files under priv/pki: $(git status --porcelain --untracked-files=all -- priv/pki | head -3)"
+  git check-ignore -q priv/pki/server_key.pem priv/pki/devices/DEMO-0001/enrollment_token \
+    || fail "git does not ignore the server key or the enrollment tokens under priv/pki"
+  [[ -z "$(git ls-files --others --exclude-standard -- priv/pki)" ]] \
+    || fail "git would add files under priv/pki: $(git ls-files --others --exclude-standard -- priv/pki | head -3)"
 
   log "mix soot_telemetry.migrate"
   mix soot_telemetry.migrate
