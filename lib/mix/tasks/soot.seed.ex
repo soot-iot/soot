@@ -102,16 +102,7 @@ defmodule Mix.Tasks.Soot.Seed do
 
     ca = find_issuing_ca(opts[:issuing_ca])
 
-    if opts[:demo] and is_nil(ca) do
-      Mix.raise("""
-      No certificate authority named #{inspect(opts[:issuing_ca])}.
-
-      `mix soot.seed --demo` issues bootstrap certificates for the demo
-      devices, so the PKI has to exist first:
-
-          mix ash_pki.init --out priv/pki
-      """)
-    end
+    if opts[:demo] and is_nil(ca), do: Mix.raise(missing_ca_message(opts[:issuing_ca]))
 
     tenant = seed_tenant(opts[:tenant_slug], opts[:tenant_name], ca)
     if ca, do: seed_revocation_list(ca)
@@ -161,11 +152,63 @@ defmodule Mix.Tasks.Soot.Seed do
   defp seed_actor, do: [actor: SootCore.Actors.system(:seed)]
   defp pki_actor, do: [actor: AshPki.Actors.system(:issuer)]
 
+  # Only "no such row" means the CA is missing. Anything else (the
+  # database unreachable, the tables not migrated) is reported as what
+  # it is instead of as a missing CA.
   defp find_issuing_ca(name) do
-    case AshPki.certificate_authority().get_by_name(name, pki_actor()) do
-      {:ok, %{} = ca} -> ca
-      _ -> nil
+    ca_module = AshPki.certificate_authority()
+
+    case ca_module.get_by_name(name, pki_actor()) do
+      {:ok, %{} = ca} ->
+        ca
+
+      {:ok, nil} ->
+        nil
+
+      {:error, error} ->
+        if not_found?(error) do
+          nil
+        else
+          Mix.raise("""
+          Could not look up the certificate authority #{inspect(name)} in #{inspect(ca_module)}:
+
+          #{Exception.message(error)}
+
+          If the tables are missing, run `mix ash.setup` first.
+          """)
+        end
     end
+  end
+
+  defp not_found?(%Ash.Error.Invalid{errors: errors}), do: Enum.any?(errors, &not_found?/1)
+  defp not_found?(%Ash.Error.Query.NotFound{}), do: true
+  defp not_found?(_), do: false
+
+  defp missing_ca_message(name) do
+    ca_module = AshPki.certificate_authority()
+
+    existing =
+      case Ash.read(ca_module, pki_actor()) do
+        {:ok, []} -> "none"
+        {:ok, cas} -> cas |> Enum.map_join(", ", &inspect(&1.name))
+        {:error, _} -> "could not be listed"
+      end
+
+    """
+    No certificate authority named #{inspect(name)}.
+
+      Looked in:         #{inspect(ca_module)} (#{inspect(Ash.DataLayer.data_layer(ca_module))})
+      Authorities there: #{existing}
+
+    `mix soot.seed --demo` issues bootstrap certificates for the demo
+    devices, so the PKI has to exist first:
+
+        mix ash_pki.init --out priv/pki
+
+    If that command just ran, check its output: it must end with
+    "==> Done." and must have run in this project, against the same
+    database (same MIX_ENV and database settings) as this one.
+    """
   end
 
   # ─── tenant + admin ─────────────────────────────────────────────────

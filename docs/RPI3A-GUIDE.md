@@ -80,7 +80,8 @@ cd my_iot
 Point it at the Postgres port from step 1:
 
 ```sh
-sed -i 's/hostname: "localhost",/hostname: "localhost",\n  port: 56432,/' config/dev.exs config/test.exs
+perl -pi -e 's/hostname: "localhost",/hostname: "localhost",\n  port: 56432,/' config/dev.exs config/test.exs
+grep -n "port: 56432" config/dev.exs      # must print one line
 ```
 
 ### 3. Database, certificate authority, demo devices
@@ -90,6 +91,12 @@ mix ash.setup                      # database and tables
 mix ash_pki.init --out priv/pki    # root CA, intermediate CA
 mix soot.seed --demo               # tenant, admin user, five devices
 ```
+
+Run them one at a time. `mix ash_pki.init` must end with `==> Done.`;
+if it stops earlier, fix what it reports and run it again (it reuses
+what it already created). `mix soot.seed --demo` needs the
+`intermediate` CA that `mix ash_pki.init` creates, and when it cannot
+find it, it prints which CAs it did find and where it looked.
 
 `mix soot.seed --demo` writes what each demo device needs to enroll
 into `priv/pki/devices/DEMO-0001/` (through `DEMO-0005`): a bootstrap
