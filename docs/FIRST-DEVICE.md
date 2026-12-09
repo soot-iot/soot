@@ -452,6 +452,19 @@ MyDevice.Device.report_weather(21.5, 40.0)  # one row on the immediate stream
 The last line uploads at once rather than in a batch; the row is in
 `telemetry_outdoor_temperature` a moment later.
 
+`health()` watches three measurements of the BEAM itself: memory,
+process count and run queue. Each needs 60 one-minute windows without a
+change of level before it is watched, so for the first hour after boot
+all three read `detection: :learning`, and each entry's `explanation`
+says how far along it is. On a Raspberry Pi 3 A+ the process count and
+the run queue were `:active` an hour after boot and memory, which climbs
+for most of the first hour, between an hour and a half and a little over
+two hours. After that a healthy device reads `level: :ok` and
+`findings: []`. A restart starts the learning again unless the device
+was away for less than three minutes. The
+[`soot_device` README](https://github.com/soot-iot/soot_device#health)
+has the details and how to watch your own metrics.
+
 ## Troubleshooting
 
 **Nothing reaches the backend.** On a board, `RingLogger.next` shows
@@ -481,6 +494,12 @@ the device's log. On the host it is printed in the `iex` session.
 board lists each interface and its state. Without a network you reach
 its console on HDMI, a serial port or the USB link, depending on the
 board.
+
+**`health()` stays in `:learning` for hours, or an idle board reports
+`drifting_up` on `soot_device.vm.process_count`.** The firmware was built
+with a `soot_device` from before its self-metrics had tolerances. In the
+device project run `mix deps.update soot_device`, then `mix firmware` and
+`mix upload` (or `mix burn`) again.
 
 **`mix firmware` fails with "Unexpected executable format".** A
 dependency in the build directory was compiled for another
