@@ -194,6 +194,8 @@ defmodule Mix.Tasks.Soot.Seed do
         {:error, _} -> "could not be listed"
       end
 
+    if AshPki.Persistence.ephemeral?(ca_module), do: Mix.raise(not_installed_message(ca_module))
+
     """
     No certificate authority named #{inspect(name)}.
 
@@ -208,6 +210,32 @@ defmodule Mix.Tasks.Soot.Seed do
     If that command just ran, check its output: it must end with
     "==> Done." and must have run in this project, against the same
     database (same MIX_ENV and database settings) as this one.
+    """
+  end
+
+  # The in-memory resources keep nothing from one `mix` command to the
+  # next, so a CA made by `mix ash_pki.init` is gone by the time this
+  # task starts. In a generated project it means the installer's
+  # configuration is not there.
+  defp not_installed_message(ca_module) do
+    """
+    This project keeps its certificate authorities in memory
+    (#{inspect(ca_module)}, #{inspect(Ash.DataLayer.data_layer(ca_module))}),
+    so what `mix ash_pki.init` created did not outlive that command.
+
+    A project set up by `mix soot.install` stores them in Postgres and
+    has this in config/config.exs:
+
+        config :ash_pki, certificate_authority: <App>.CertificateAuthority, ...
+
+    It is missing here: the Soot installer did not run in this project,
+    or its changes were not applied. Run it, then set up the database
+    and the PKI again:
+
+        mix soot.install --yes
+        mix ash.setup
+        mix ash_pki.init --out priv/pki
+        mix soot.seed --demo
     """
   end
 

@@ -144,10 +144,11 @@ defmodule Mix.Tasks.Soot.SeedTest do
   test "--demo refuses to run without the issuing CA", ctx do
     assert_raise Mix.Error, ~r/mix ash_pki.init/, fn -> seed(ctx, ["--demo"]) end
 
-    # The message says where it looked and what it found there.
+    # The test resources are in memory, which the message names as the cause.
     error = assert_raise Mix.Error, fn -> seed(ctx, ["--demo"]) end
     assert error.message =~ inspect(AshPki.certificate_authority())
-    assert error.message =~ "Authorities there:"
+    assert error.message =~ "in memory"
+    assert error.message =~ "mix soot.install --yes"
     assert {:error, _} = SootCore.Tenant.get_by_slug(ctx.slug, seed_actor())
   end
 
