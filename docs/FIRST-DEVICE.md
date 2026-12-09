@@ -21,6 +21,9 @@ for an IP address.
   an image. None of them has been booted with it. Wired Ethernet in
   particular is the configuration Nerves generates, not something
   tried here.
+* `qemu_aarch64`: the firmware boots in QEMU and the device starts
+  (the project's QEMU tests pass). It has not talked to a backend
+  from there.
 
 MQTT (device shadow and commands) is left out here. It needs a broker
 and the `emqtt` client in the device project, and that has not been
@@ -524,7 +527,8 @@ burn the card again as well; for the host run, delete `host_data/`.
   has the DSL and what the backfill guarantees.
 * `mix test` in `my_device` runs the generated host tests against an
   in-process backend. The project also has a `qemu_aarch64` target and
-  QEMU tests (`mix test --include qemu`) for running the firmware
-  without a board.
+  tests that boot the firmware in QEMU, without a board:
+  `MIX_TARGET=qemu_aarch64 MIX_ENV=test mix firmware`, then
+  `mix test --include qemu`.
 * MQTT, device shadow and commands: the "MQTT broker" section of the
   [README](../README.md).
