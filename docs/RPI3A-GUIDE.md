@@ -5,13 +5,11 @@ with it over WiFi and uploads telemetry. About an hour, most of it
 waiting for builds.
 
 **How far this has been tested.** Every command below was run on Linux
-with Elixir 1.20.5 / OTP 29, with a server certificate issued for an
-IP address, up to and including `mix firmware` for the `rpi3a` target.
-The generated device was run on the build host against the backend:
-it enrolled, fetched the contract, and its CPU and memory rows arrived
-in ClickHouse. The firmware has **not** been booted on a physical
-3A+. Steps 9 and 10 are therefore the untested part; the
-troubleshooting section says where to look.
+with Elixir 1.20 / OTP 29, with a server certificate issued for an IP
+address. Firmware built this way has run on a physical 3A+: it joined
+the WiFi, set its clock, enrolled, fetched the contract and uploaded
+CPU and memory batches every five minutes, with the backend on another
+subnet of the same network.
 
 MQTT (device shadow and commands) is left out here. It needs a broker
 and a NIF in the firmware that has not been cross-compiled for a Pi
@@ -308,7 +306,13 @@ device's log.
   failing. From the Pi, `:gen_tcp.connect(~c"<SERVER_IP>", 4443, [])`
   tells you whether the port is reachable at all (firewall, wrong
   network, wrong address).
-* A TLS or hostname error: the address in `MY_DEVICE_ENROLL_URL` is
+* One `Certificate Expired` right after boot, then nothing more: the
+  Pi tried to enroll before its clock was set, so the server's
+  certificate looked like it was from the future. It retries and
+  succeeds once NTP has answered. If it keeps repeating,
+  `NervesTime.synchronized?()` is `false`: the Pi cannot reach an NTP
+  server.
+* Another TLS or hostname error: the address in `MY_DEVICE_ENROLL_URL` is
   not the one the certificate from step 4 names, or the backend was
   started without the two `SOOT_TLS_*` variables from step 6.
 * `invalid_token` (HTTP 403) from `/enroll`: the token has been used.
