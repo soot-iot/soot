@@ -154,19 +154,27 @@ Two listeners are now up:
 * `https://<SERVER_IP>:4443` for devices. It requires a client
   certificate.
 
-From a second terminal in `my_iot`, check the device listener the way
-the Pi will see it. The first line must say 403 (no certificate), the
-second 200:
+Open a second terminal and check the device listener the way the Pi
+will see it. The paths are relative to `my_iot`, so go there first.
+The first `curl` must print 403 (no certificate), the second 200:
 
 ```sh
-export SERVER_IP=192.168.1.50
+cd my_iot                          # from wherever you created it
+export SERVER_IP=192.168.1.50      # the same address as before
 D=priv/pki/devices/DEMO-0001
+ls priv/pki/root_ca.pem $D/bootstrap.cert.pem $D/bootstrap.key.pem
+
 curl -s -o /dev/null -w '%{http_code}\n' --cacert priv/pki/root_ca.pem \
     https://$SERVER_IP:4443/.well-known/soot/contract
 curl -s -o /dev/null -w '%{http_code}\n' --cacert priv/pki/root_ca.pem \
     --cert $D/bootstrap.cert.pem --key $D/bootstrap.key.pem \
     https://$SERVER_IP:4443/.well-known/soot/contract
 ```
+
+If `ls` reports a missing file, you are not in `my_iot` (newer `curl`
+versions then say `option --cacert: is badly used here`). A printed
+`000` means nothing answered on that address and port: the server is
+not running, or the firewall blocks 4443.
 
 If `curl` complains about the certificate, step 4 did not take: the
 address in the URL and the one in the certificate differ.
