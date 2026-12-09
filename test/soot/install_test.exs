@@ -85,7 +85,7 @@ defmodule Mix.Tasks.Soot.InstallTest do
       # by `soot.install`, so the task is available.
       info = Mix.Tasks.Soot.Install.info([], nil)
 
-      assert {:ash_postgres, "~> 2.6"} in info.installs
+      assert {:ash_postgres, "~> 2.16"} in info.installs
     end
 
     test "long_doc shows the single-flag bootstrap command" do

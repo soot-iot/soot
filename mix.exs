@@ -89,6 +89,11 @@ defmodule Soot.MixProject do
       # The MQTT client behind `Soot.MQTT` (`AshMqtt.Runtime.Transport.EMQTT`);
       # optional in ash_mqtt. Its `quicer` dependency is a NIF built
       # with cmake.
+      # emqtt 1.16.2 (the latest) requires quicer 0.2.15 exactly, so
+      # quicer stays there although 0.4.x exists. Held back through
+      # soot_admin (reasons in its mix.exs): assent 0.2.13 and
+      # bcrypt_elixir 3.3.2 by ash_authentication 4.15, gettext 1.0.2 by
+      # cinder 0.18.1.
       {:emqtt, "~> 1.16"},
       {:igniter, "~> 0.9", optional: true},
       # `mix soot.seed --demo` generates device keys and CSRs.
@@ -102,7 +107,7 @@ defmodule Soot.MixProject do
       # under `:test` quiets the warning and lets the citext-extension
       # test exercise the real `AshPostgres.Igniter` code path against
       # an `Igniter.Test` project.
-      {:ash_postgres, "~> 2.6", only: [:dev, :test]},
+      {:ash_postgres, "~> 2.16", only: [:dev, :test]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: [:dev], runtime: false},

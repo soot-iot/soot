@@ -75,7 +75,7 @@ if Code.ensure_loaded?(Igniter) do
     defp add_phoenix_test_dep(igniter) do
       Igniter.Project.Deps.add_dep(
         igniter,
-        {:phoenix_test, "~> 0.7", only: :test, runtime: false}
+        {:phoenix_test, "~> 0.14", only: :test, runtime: false}
       )
     end
 
@@ -171,7 +171,7 @@ else
     def run(_argv) do
       Mix.shell().error("""
       The task `soot.gen.phoenix_test` requires igniter. Add
-      `{:igniter, "~> 0.6"}` to your project deps and try again, or
+      `{:igniter, "~> 0.9"}` to your project deps and try again, or
       invoke via:
 
           mix igniter.install soot

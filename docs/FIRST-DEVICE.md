@@ -95,6 +95,10 @@ mix igniter.new my_iot --with phx.new \
 cd my_iot
 ```
 
+`gettext@1.0.2`: `cinder` 0.18.1 (the admin tables) requires
+`gettext ~> 1.0.0` and `phx.new` locks 1.1.0; without the pin dependency
+resolution fails. Drop it once cinder 0.18.2 is on Hex.
+
 Point it at the Postgres port from step 1:
 
 ```sh

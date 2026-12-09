@@ -20,7 +20,7 @@
 
 services:
   postgres:
-    image: postgres:16
+    image: postgres:19
     container_name: soot_e2e_postgres
     environment:
       POSTGRES_USER: postgres
@@ -34,10 +34,12 @@ services:
       timeout: 5s
       retries: 20
     tmpfs:
-      - /var/lib/postgresql/data
+      # postgres 18 and later keep their data under /var/lib/postgresql/<major>
+      # and refuse to start with a mount at /var/lib/postgresql/data.
+      - /var/lib/postgresql
 
   clickhouse:
-    image: clickhouse/clickhouse-server:25.3
+    image: clickhouse/clickhouse-server:26.11
     container_name: soot_e2e_clickhouse
     environment:
       CLICKHOUSE_USER: soot

@@ -135,7 +135,7 @@ The CI job is a single `integration_e2e` job in
 ```yaml
 services:
   postgres:
-    image: postgres:16
+    image: postgres:19
     env:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
@@ -157,7 +157,7 @@ services:
       --health-retries 12
 
   clickhouse:
-    image: clickhouse/clickhouse-server:25.3
+    image: clickhouse/clickhouse-server:26.11
     env:
       CLICKHOUSE_USER: soot
       CLICKHOUSE_PASSWORD: soot
@@ -368,7 +368,7 @@ integration-test idiom. The `qemu_rpc/3` helper already exists in
     echo "::group::Backend log";  cat /tmp/soot_e2e/backend.log;            echo "::endgroup::"
     echo "::group::EMQX log";     docker logs $(docker ps -q -f ancestor=emqx/emqx:5.8.0); echo "::endgroup::"
     echo "::group::QEMU console"; cat /tmp/soot_e2e_device/qemu.log;        echo "::endgroup::"
-    echo "::group::Postgres log"; docker logs $(docker ps -q -f ancestor=postgres:16); echo "::endgroup::"
+    echo "::group::Postgres log"; docker logs $(docker ps -q -f ancestor=postgres:19); echo "::endgroup::"
 
 - name: Stop backend
   if: always()

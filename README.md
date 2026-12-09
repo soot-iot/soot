@@ -83,7 +83,8 @@ mix phx.server
 `gettext@1.0.2` is there because `cinder` (the admin tables) requires
 `gettext ~> 1.0.0` while `phx.new` locks 1.1. The pin has to be on the
 command line: dependency resolution fails before the installer is
-fetched.
+fetched. cinder accepts gettext 1.1 on its `0.18-stable` branch
+(not released yet); drop the pin once cinder 0.18.2 is on Hex.
 
 The app now serves:
 

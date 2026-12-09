@@ -134,7 +134,7 @@ if Code.ensure_loaded?(Igniter) do
     # here adds it to the consumer's `mix.exs` (and runs `mix deps.get`)
     # before `soot.install`'s compose chain reaches `ash_postgres.install`,
     # so the task is loadable when we go to compose it.
-    @forced_top_level_deps [{:ash_postgres, "~> 2.6"}]
+    @forced_top_level_deps [{:ash_postgres, "~> 2.16"}]
 
     @impl Igniter.Mix.Task
     def info(_argv, _composing_task) do
