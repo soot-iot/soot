@@ -22,6 +22,37 @@ soot.install`).
   `rpi3a` target. The guide says what was run where: everything on the
   host and on a 3 A+, firmware builds only for the other targets.
 
+### Changed — a dense admin UI with charts, a shadow panel and a segment page
+- Through `soot_admin.install`, `mix soot.install` now generates an
+  admin shell with a slim top bar and pages that use the whole window:
+  compact tables with sticky headers that scroll inside their own box,
+  the telemetry page one stream at a time with charts of its numeric
+  columns (1 h / 6 h / 24 h / 7 d, a line per device), charts on the
+  device page, a shadow panel there (desired next to reported, set a
+  desired attribute, send a declared command; it says so when the
+  backend has no MQTT connection), and a page per segment that charts
+  its rollup. All styling is one stylesheet imported into
+  `assets/css/app.css`. See the `soot_admin` CHANGELOG and its README
+  ("Upgrading a generated project") for an existing project.
+- `scripts/integration_e2e.sh`: `gen-backend` checks the generated
+  project with `mix format --check-formatted`; `seed` checks that git
+  sees nothing under `priv/pki`; `device-flow` checks the charts, the
+  shadow panel and the segment page of the admin UI.
+- The generated `phoenix_test` admin suite also mounts a segment page.
+
+### Fixed
+- The `install_soot` migration failed `mix format --check-formatted`
+  in the generated project (`mix ash.codegen` formats what it writes
+  once, and the formatter needs a second pass for a `references(...)`
+  column). The installer now runs `mix format` over the migrations
+  after the codegen.
+- `mix soot.seed --demo` writes a `.gitignore` into its `--out`
+  directory (bootstrap keys and enrollment tokens), and `mix
+  ash_pki.init` one into `priv/pki`, so none of it is picked up by
+  `git add .`. A project that already has `priv/pki` gets the file by
+  running `mix ash_pki.init --out priv/pki` again (it reuses the CAs
+  and keeps the server key).
+
 ### Added — admin UI that shows the data and acts on it
 - `mix soot.install` now generates (through `soot_admin.install`) a
   telemetry page that reads the latest rows of every stream from

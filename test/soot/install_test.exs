@@ -420,6 +420,17 @@ defmodule Mix.Tasks.Soot.InstallTest do
                Enum.filter(result.tasks, &match?({"ash.codegen", _}, &1))
     end
 
+    test "the migration is formatted once more after it was generated, as the last task" do
+      result =
+        setup_project()
+        |> Igniter.compose_task("soot.install", [])
+
+      # `mix ash.codegen` leaves a `references(...)` column in a shape
+      # `mix format --check-formatted` rejects; a second pass settles it.
+      assert [{"ash.codegen", ["install_soot"]}, {"format", ["priv/*/migrations/*.exs"]}] =
+               Enum.take(result.tasks, -2)
+    end
+
     test "a name no existing migration carries" do
       result =
         test_project(

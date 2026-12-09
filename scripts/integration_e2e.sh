@@ -233,6 +233,11 @@ stage_gen_backend() {
 
   log "mix compile --warnings-as-errors (generated project)"
   mix compile --warnings-as-errors
+
+  # Everything the installers wrote, the migration included, is as
+  # `mix format` leaves it.
+  log "mix format --check-formatted (generated project)"
+  mix format --check-formatted
 }
 
 # --------------------------------------------------------------------
@@ -259,6 +264,13 @@ stage_seed() {
 
   log "mix soot.seed --demo"
   mix soot.seed --demo
+
+  # Keys, bootstrap credentials and enrollment tokens are on disk now;
+  # none of it may be picked up by `git add`.
+  [[ -f priv/pki/server_key.pem && -f priv/pki/devices/DEMO-0001/enrollment_token ]] \
+    || fail "priv/pki lacks the server key or the demo devices' enrollment material"
+  [[ -z "$(git status --porcelain --untracked-files=all -- priv/pki)" ]] \
+    || fail "git sees files under priv/pki: $(git status --porcelain --untracked-files=all -- priv/pki | head -3)"
 
   log "mix soot_telemetry.migrate"
   mix soot_telemetry.migrate
@@ -614,15 +626,16 @@ stage_device_flow() {
 }
 
 # What the operator sees once a device has uploaded: the telemetry page
-# lists the rows read from ClickHouse with the device's serial, and the
-# device's own page shows it operational with its uploads. Uses the
-# session `check_magic_link_sign_in` left behind when the backend was
-# (re)started.
+# lists the stream's rows read from ClickHouse with the device's serial
+# and charts its values, the device's own page shows it operational
+# with its uploads, its shadow and its controls, and the segment page
+# charts the rollup. Uses the session `check_magic_link_sign_in` left
+# behind when the backend was (re)started.
 check_admin_shows_device() {
-  local base="$1" serial="$2" jar="$TMP/signin.cookies" page="$TMP/admin.html" code id rows
+  local base="$1" serial="$2" jar="$TMP/signin.cookies" page="$TMP/admin.html" code id rows flat
 
-  code="$(curl -s -b "$jar" -o "$page" -w '%{http_code}' "$base/admin/telemetry")"
-  [[ "$code" == 200 ]] || fail "GET /admin/telemetry as the signed-in admin answered $code"
+  code="$(curl -s -b "$jar" -o "$page" -w '%{http_code}' "$base/admin/telemetry?stream=outdoor_temperature")"
+  [[ "$code" == 200 ]] || fail "GET /admin/telemetry?stream=outdoor_temperature as the signed-in admin answered $code"
   grep -q 'id="soot-telemetry-stream-outdoor_temperature-rows"' "$page" \
     || fail "/admin/telemetry shows no rows for the outdoor_temperature stream the device uploaded to"
   grep -q "$serial" "$page" || fail "/admin/telemetry does not name $serial next to its rows"
@@ -630,13 +643,23 @@ check_admin_shows_device() {
     fail "/admin/telemetry reports an error reading a stream from ClickHouse"
   fi
 
-  rows="$(tr -d '\n' < "$page" | grep -o 'id="soot-telemetry-stream-outdoor_temperature-count"[^>]*>[^<]*' | grep -o '[0-9]\+' | tail -1)"
+  flat="$(tr -d '\n' < "$page")"
+  rows="$(grep -o 'id="soot-telemetry-stream-outdoor_temperature-count"[^>]*>[^<]*' <<< "$flat" | grep -o '[0-9]\+' | tail -1)"
   [[ "${rows:-0}" -ge 1 ]] || fail "/admin/telemetry counts '${rows:-}' rows in outdoor_temperature, expected at least 1"
+
+  # The rows were uploaded a moment ago, so the chart of the last hour
+  # has something drawn: a line, or dots for lone samples.
+  grep -o '<figure id="soot-telemetry-stream-outdoor_temperature-chart-celsius".*</figure>' <<< "$flat" \
+    | grep -q 'class="soot-chart-\(line\|dots\)"' \
+    || fail "/admin/telemetry draws nothing in the chart of outdoor_temperature.celsius"
+  grep -q 'id="soot-telemetry-tab-cpu"' "$page" \
+    || fail "/admin/telemetry does not offer the cpu stream as a tab"
 
   id="$(psql_value "SELECT id FROM devices WHERE serial = '$serial'")"
   code="$(curl -s -b "$jar" -o "$page" -w '%{http_code}' "$base/admin/devices/$id")"
   [[ "$code" == 200 ]] || fail "GET /admin/devices/$id answered $code"
-  tr -d '\n' < "$page" | grep -q 'id="soot-device-state"[^>]*>[[:space:]]*operational' \
+  flat="$(tr -d '\n' < "$page")"
+  grep -q 'id="soot-device-state"[^>]*>[[:space:]]*operational' <<< "$flat" \
     || fail "the device page of $serial does not show it operational"
   grep -q 'id="soot-device-certificate-operational"' "$page" \
     || fail "the device page of $serial does not list its operational certificate"
@@ -644,8 +667,32 @@ check_admin_shows_device() {
     || fail "the device page of $serial lists no ingest sessions"
   grep -q 'id="soot-action-device-quarantine-' "$page" \
     || fail "the device page of $serial has no Quarantine control"
+  grep -q 'id="soot-device-telemetry-stream-cpu-chart-load_1m"' "$page" \
+    || fail "the device page of $serial has no chart of cpu.load_1m"
 
-  log "admin UI: /admin/telemetry shows $rows outdoor_temperature rows of $serial from ClickHouse; its device page shows it operational with certificate, sessions and controls"
+  # The shadow panel: the backend is connected to the broker, the
+  # attributes come from the generated DeviceShadow resource, the
+  # device's report is shown, and the declared command has a button.
+  grep -q 'id="soot-shadow-mqtt"[^>]*>MQTT connected' <<< "$flat" \
+    || fail "the device page of $serial does not show the backend as connected to the broker"
+  grep -o '<tr id="soot-shadow-attribute-firmware_version">.*</tr>' <<< "$flat" | grep -q 'e2e-1\.0\.' \
+    || fail "the shadow panel of $serial does not show the firmware_version the device reported"
+  grep -q 'id="soot-shadow-set-identify"' "$page" \
+    || fail "the shadow panel of $serial has no control to set the desired identify"
+  grep -q 'id="soot-shadow-command-ping"' "$page" \
+    || fail "the shadow panel of $serial has no button for the ping command"
+
+  # The generated segment: its page charts the rollup of the cpu rows.
+  code="$(curl -s -b "$jar" -o "$page" -w '%{http_code}' "$base/admin/segments/cpu_five_minute")"
+  [[ "$code" == 200 ]] || fail "GET /admin/segments/cpu_five_minute answered $code"
+  if grep -q 'role="alert"' "$page"; then
+    fail "/admin/segments/cpu_five_minute reports an error reading the segment from ClickHouse"
+  fi
+  tr -d '\n' < "$page" | grep -o '<figure id="soot-segment-chart-samples".*</figure>' \
+    | grep -q 'class="soot-chart-\(line\|dots\)"' \
+    || fail "/admin/segments/cpu_five_minute draws nothing in the chart of the samples metric"
+
+  log "admin UI: /admin/telemetry shows $rows outdoor_temperature rows of $serial from ClickHouse and charts them; its device page shows it operational with certificate, sessions, charts, shadow and controls; the cpu segment is charted"
 }
 
 # --------------------------------------------------------------------

@@ -91,6 +91,9 @@ defmodule Mix.Tasks.Soot.SeedTest do
 
     assert devices |> Enum.map(& &1.serial) |> Enum.sort() == ["DEMO-0001", "DEMO-0002"]
 
+    # bootstrap keys and tokens: the directory is kept out of git
+    assert File.read!(Path.join(@tmp, ".gitignore")) =~ ~r/^\*$/m
+
     for device <- devices do
       assert device.state == :bootstrapped
       dir = Path.join(@tmp, device.serial)

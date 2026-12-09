@@ -422,16 +422,29 @@ as in step 6:
 
 * `http://localhost:4000/admin/devices` lists the five demo devices.
   Yours turns from `bootstrapped` to `operational` when it has
-  enrolled (reload the page to see it). Its serial is a link.
-* The device's page shows its state, the bootstrap certificate it was
-  built with and the operational certificate it was issued, one ingest
-  session per stream with the time and size of the last upload, and
-  the latest ten rows of each stream. It reads again every five
-  seconds, so leave it open and the first batch appears by itself.
-* `http://localhost:4000/admin/telemetry` shows every stream with its
-  row count, the time of the newest row and the latest fifty rows,
+  enrolled; the table reads again every ten seconds. Its serial is a
+  link.
+* The device's page shows its state, its shadow, the bootstrap
+  certificate it was built with and the operational certificate it was
+  issued, one ingest session per stream with the time and size of the
+  last upload, and per stream a chart of each numeric column and the
+  latest ten rows. It reads again every five seconds, so leave it open
+  and the first batch appears by itself. `1h`, `6h`, `24h` and `7d`
+  above the charts set their time range; a line stops where samples
+  are missing.
+* `http://localhost:4000/admin/telemetry` shows one stream at a time
+  (the tabs at the top carry each stream's row count): charts of its
+  numeric columns with a line per device, and the latest fifty rows,
   newest first, also refreshed every five seconds. Before the first
-  upload each stream says "No rows yet".
+  upload a stream says "No rows yet".
+* `http://localhost:4000/admin/segments` lists the rollup from step 5;
+  its name opens a chart per metric (average, 95th percentile, sample
+  count) in the segment's own five-minute buckets.
+
+Without a broker (this guide leaves MQTT out) the shadow panel on the
+device's page says that the backend has no MQTT connection: a desired
+value you set there is stored but not delivered, and the `ping` button
+is disabled.
 
 The device's page is also where you act on it. Quarantine makes the
 backend refuse its uploads (`403 device_not_operational`) until you

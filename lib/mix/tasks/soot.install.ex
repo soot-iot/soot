@@ -72,7 +72,8 @@ defmodule Mix.Tasks.Soot.Install.Docs do
         :broker`), the CRL base URL, the `/broker/auth` secret outside
         `:prod`, ClickHouse, and the two listeners above.
       * One migration for everything the composed installers
-        generated, `install_soot`, instead of one per installer.
+        generated, `install_soot`, instead of one per installer,
+        formatted the way `mix format` leaves it.
       * On the generated `User`: `:role`, `:tenant_id`, an
         admin-provisioning action, and public registration disabled.
 
@@ -399,7 +400,14 @@ if Code.ensure_loaded?(Igniter) do
     # `install_soot`, or `install_soot_2`, ... when the project already
     # has a migration of that name (Ecto refuses two with one name),
     # which is the case when a re-run generates something again.
+    #
+    # The migration is then formatted once more. `mix ash.codegen` runs
+    # the formatter over what it generates, but one pass leaves a
+    # `references(...)` column as `), null: false` on one line, which a
+    # second pass (and so `mix format --check-formatted` in the
+    # project) breaks in two. It runs last, when the migration exists.
     @codegen_name "install_soot"
+    @migrations "priv/*/migrations/*.exs"
 
     defp name_codegen(igniter) do
       case Enum.split_with(igniter.tasks, &match?({"ash.codegen", _}, &1)) do
@@ -407,9 +415,9 @@ if Code.ensure_loaded?(Igniter) do
           igniter
 
         {_codegen, others} ->
-          Igniter.add_task(%{igniter | tasks: others}, "ash.codegen", [
-            unique_codegen_name(igniter)
-          ])
+          %{igniter | tasks: others}
+          |> Igniter.add_task("ash.codegen", [unique_codegen_name(igniter)])
+          |> Igniter.add_task("format", [@migrations])
       end
     end
 

@@ -398,6 +398,8 @@ defmodule Mix.Tasks.Soot.Seed do
   defp provision_device(%{state: :unprovisioned} = device, tenant, ca, out) do
     dir = Path.join(out, device.serial)
     File.mkdir_p!(dir)
+    # bootstrap keys and enrollment tokens are not for version control
+    AshPki.OutputDir.keep_out_of_git(out, :all)
 
     key = X509.PrivateKey.new_ec(:secp256r1)
     csr_pem = key |> X509.CSR.new("/CN=#{device.serial}") |> X509.CSR.to_pem()
