@@ -5,8 +5,9 @@ what is planned. Where a document and a library's own README or
 moduledocs disagree about an exact name or option, the library is
 right.
 
-To try the whole thing on hardware, start with the
-[Raspberry Pi 3 A+ guide](RPI3A-GUIDE.md).
+To try the whole thing, start with
+[A first device, end to end](FIRST-DEVICE.md): a backend on your own
+machine and one device, on a Nerves board or on the same machine.
 
 | Document | Covers | Status |
 |---|---|---|

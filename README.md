@@ -393,9 +393,10 @@ left in `/tmp/soot_e2e/{my_iot,my_device}`.
 
 ## Device-side Quickstart (Nerves)
 
-For a complete walkthrough on real hardware, backend on your own
-machine and a Raspberry Pi 3 A+ enrolling with it over WiFi, see
-[docs/RPI3A-GUIDE.md](docs/RPI3A-GUIDE.md).
+For a complete walkthrough, backend on your own machine and one device
+enrolling with it and uploading telemetry (a Nerves board, or a
+process on the same machine if you have no hardware), see
+[docs/FIRST-DEVICE.md](docs/FIRST-DEVICE.md).
 
 ```sh
 mix archive.install hex igniter_new

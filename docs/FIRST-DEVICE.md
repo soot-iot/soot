@@ -1,40 +1,57 @@
-# Trying Soot on a Raspberry Pi 3 A+
+# A first device, end to end
 
-A backend on your own machine and one Raspberry Pi 3 A+ that enrolls
-with it over WiFi and uploads telemetry. About an hour, most of it
-waiting for builds.
+A backend on your own machine and one device that enrolls with it and
+uploads telemetry. The device is a Nerves board (a Raspberry Pi, a
+BeagleBone, a PC) or, if you have no hardware at hand, a process on
+the same machine. About an hour with a board, most of it waiting for
+builds.
 
-**How far this has been tested.** Every command below was run on Linux
-with Elixir 1.20 / OTP 29, with a server certificate issued for an IP
-address. Firmware built this way has run on a physical 3A+: it joined
-the WiFi, set its clock, enrolled, fetched the contract and uploaded
-CPU and memory batches every five minutes, with the backend on another
-subnet of the same network.
+**How far this has been tested.** Every backend command below was run
+on Linux with Elixir 1.20 / OTP 29, with a server certificate issued
+for an IP address.
+
+* Device on the build machine (step 9a): the whole flow. It enrolled,
+  fetched the contract, and its CPU, memory and disk batches and a row
+  on the immediate stream arrived in ClickHouse.
+* Raspberry Pi 3 A+ (`rpi3a`): the whole flow on a physical board. It
+  joined the WiFi, set its clock, enrolled, fetched the contract and
+  uploaded CPU, memory and disk batches, with the backend on another
+  subnet of the same network. On-device health detection ran.
+* Every other target in the table in step 9b: `mix firmware` builds
+  an image. None of them has been booted with it. Wired Ethernet in
+  particular is the configuration Nerves generates, not something
+  tried here.
 
 MQTT (device shadow and commands) is left out here. It needs a broker
-and a NIF in the firmware that has not been cross-compiled for a Pi
-yet. The device runs without it and logs that shadow and commands are
-off.
+and the `emqtt` client in the device project, and that has not been
+run on a board yet. The device runs without it and logs that shadow
+and commands are off.
 
 ## What you need
 
 * Elixir 1.18 or later, Docker, `git`, `openssl`.
-* For the firmware: `fwup`, `squashfs-tools`, and an SSH public key
-  in `~/.ssh` (the Nerves project refuses to build without one). See
-  the [Nerves installation guide](https://nerves.hexdocs.pm/installation.html).
-* A Raspberry Pi 3 A+, a microSD card, and a 2.4 or 5 GHz WiFi
-  network that both the Pi and your machine are on.
-* Your machine's IP address on that network. The Pi checks that the
-  server's certificate was issued for the address it connects to, so
-  pick the address now and use it everywhere. If it changes later,
-  repeat step 4 and rebuild the firmware.
+* Your machine's IP address on the network the device will be on. The
+  device checks that the server's certificate was issued for the
+  address it connects to, so pick the address now and use it
+  everywhere. If it changes later, repeat step 4 and rebuild the
+  firmware. A host name works too, see step 4.
 
 ```sh
 export SERVER_IP=192.168.1.50      # your machine's LAN address
 ```
 
-Open TCP port 4443 on your machine's firewall for the LAN. Nothing
-else has to be reachable from the Pi.
+For a board, also:
+
+* `fwup`, `squashfs-tools`, and an SSH public key in `~/.ssh` (the
+  Nerves project refuses to build without one). See the
+  [Nerves installation guide](https://nerves.hexdocs.pm/installation.html).
+* A board from the table in step 9b and what it boots from, for most
+  of them a microSD card.
+* A network that both the board and your machine are on, with a route
+  to the internet: the board sets its clock over NTP before it can
+  enroll. Wired Ethernet where the board has it, otherwise WiFi.
+* TCP port 4443 open on your machine's firewall for that network.
+  Nothing else has to be reachable from the device.
 
 All commands in one part of this guide are meant for the same
 terminal, so the `export`s stay in effect.
@@ -102,8 +119,9 @@ certificate, its key, and a single-use enrollment token.
 
 ### 4. A server certificate for your IP address
 
-`mix ash_pki.init` made a server certificate for `localhost`, which
-the Pi would reject. Issue one for `SERVER_IP`:
+`mix ash_pki.init` made a server certificate for `localhost`, which a
+device connecting to `SERVER_IP` would reject. Issue one for
+`SERVER_IP`:
 
 ```sh
 mix ash_pki.gen.cert --issuer intermediate --template server \
@@ -163,7 +181,7 @@ Two listeners are now up:
 * `https://<SERVER_IP>:4443` for devices. It requires a client
   certificate.
 
-Open a second terminal and check the device listener the way the Pi
+Open a second terminal and check the device listener the way a device
 will see it. The paths are relative to `my_iot`, so go there first.
 The first `curl` must print 403 (no certificate), the second 200:
 
@@ -192,7 +210,7 @@ address in the URL and the one in the certificate differ.
 
 Work next to `my_iot`, in a new terminal.
 
-### 7. Generate the firmware project
+### 7. Generate the device project
 
 ```sh
 export SERVER_IP=192.168.1.50
@@ -203,41 +221,112 @@ mix igniter.new my_device --with nerves.new \
 cd my_device
 ```
 
-Give it the first demo device's credentials and the backend's CA
+Give it one demo device's credentials and the backend's CA
 certificates. They are copied into `rootfs_overlay/etc/soot/` and end
 up in the firmware image:
 
 ```sh
+export DEVICE=DEMO-0001
 PKI=../my_iot/priv/pki
 cat $PKI/root_ca.pem $PKI/intermediate_ca.pem > trust.pem
 mix soot_device.install --yes \
-    --bootstrap-cert $PKI/devices/DEMO-0001/bootstrap.cert.pem \
-    --bootstrap-key  $PKI/devices/DEMO-0001/bootstrap.key.pem \
+    --bootstrap-cert $PKI/devices/$DEVICE/bootstrap.cert.pem \
+    --bootstrap-key  $PKI/devices/$DEVICE/bootstrap.key.pem \
     --trust-pem trust.pem
 ls rootfs_overlay/etc/soot         # bootstrap.key  bootstrap.pem  trust.pem
 ```
 
-### 8. Add the 3A+ target and your WiFi
+A demo device enrolls once; that uses up its token. For another
+device, and when you move from the host run in step 9a to a board,
+take the next one (`DEMO-0002`, ...): delete `rootfs_overlay/etc/soot/`
+(the installer does not overwrite existing files), change `DEVICE`,
+run the block above again and repeat step 8.
 
-The Nerves project template does not list the 3A+. In `mix.exs`, add
-`:rpi3a` to `@all_targets` and its system to the dependencies:
+### 8. Settings
 
-```elixir
-  @all_targets [
-    ...
-    :rpi3,
-    :rpi3a,
-    ...
-  ]
+The device reads its settings from the environment, in
+`config/config.exs`. For firmware that happens when it is built, so
+they are fixed in the image.
 
-      {:nerves_system_rpi3, "~> 2.0", runtime: false, targets: :rpi3},
-      {:nerves_system_rpi3a, "~> 2.2", runtime: false, targets: :rpi3a},
+```sh
+export MY_DEVICE_SERIAL=$DEVICE
+export MY_DEVICE_ENROLL_URL=https://$SERVER_IP:4443/enroll
+export MY_DEVICE_CONTRACT_URL=https://$SERVER_IP:4443/.well-known/soot/contract
+export SOOT_ENROLLMENT_TOKEN=$(cat ../my_iot/priv/pki/devices/$DEVICE/enrollment_token)
 ```
 
-(`rpi3` is the 64-bit system for the 3 B / B+; the A+ has its own.)
+Now either run the device on this machine (9a) or build firmware for a
+board (9b). 9a needs no hardware and takes a minute, so it is also a
+quick way to find out whether the backend is set up right before you
+wait for a firmware build.
 
-In `config/target.exs`, set your country code and replace the `wlan0`
-entry with your network:
+### 9a. Run it on this machine
+
+Without `MIX_TARGET`, Mix builds for the host. The generated project
+does not start the device there by itself, because the credentials and
+the data directory are at paths that exist on a board (`/etc/soot`,
+`/data/soot`). Point it at a local data directory and start it by hand
+with the files from step 7:
+
+```sh
+MY_DEVICE_PERSISTENCE_DIR=$PWD/host_data iex -S mix
+```
+
+```elixir
+etc = "rootfs_overlay/etc/soot"
+
+MyDevice.Device.start_link(
+  MyDevice.SootDeviceConfig.device_opts(
+    bootstrap_cert: File.read!("#{etc}/bootstrap.pem"),
+    bootstrap_key: File.read!("#{etc}/bootstrap.key"),
+    trust_pems: [File.read!("#{etc}/trust.pem")]
+  )
+)
+```
+
+It enrolls and fetches the contract within a few seconds. Leave the
+session open and go to step 10; the calls listed there under "On the
+device" work in this session.
+
+The operational certificate and the device's stored metrics are in
+`host_data/`. With that directory in place, the same two commands
+later carry on as the same device without enrolling again.
+
+### 9b. Build firmware for a board
+
+**Target.** `MIX_TARGET` selects the board:
+
+| `MIX_TARGET` | Board | Network on the board |
+|---|---|---|
+| `rpi` | Raspberry Pi A+, B, B+ | Ethernet on the B and B+ |
+| `rpi0` | Raspberry Pi Zero, Zero W | WiFi on the Zero W |
+| `rpi0_2` | Raspberry Pi Zero 2 W | WiFi |
+| `rpi2` | Raspberry Pi 2 B | Ethernet |
+| `rpi3` | Raspberry Pi 3 B, 3 B+ | Ethernet, WiFi |
+| `rpi3a` | Raspberry Pi 3 A+ | WiFi |
+| `rpi4` | Raspberry Pi 4 | Ethernet, WiFi |
+| `rpi5` | Raspberry Pi 5 | Ethernet, WiFi |
+| `bbb` | BeagleBone Black, Green, PocketBeagle | Ethernet on the Black and Green |
+| `x86_64` | 64-bit PC | Ethernet |
+| `mangopi_mq_pro` | MangoPi MQ-Pro | see the system's documentation |
+| `trellis` | Trellis boards (Nerves Starter Kit) | see the system's documentation |
+
+```sh
+export MIX_TARGET=rpi3a            # yours, from the table
+```
+
+These are the targets in `@all_targets` in `mix.exs`, each with a
+`nerves_system_<target>` dependency. The system's documentation (for
+example [nerves_system_rpi4](https://hexdocs.pm/nerves_system_rpi4))
+says which board revisions and peripherals it supports, where its
+console is and what it boots from. The network column is what the
+board has, not what was tried here.
+
+**Network.** The generated `config/target.exs` brings up wired
+Ethernet (`eth0`) with DHCP. A board on a cable needs no change.
+
+For WiFi, set your country code and replace the `wlan0` entry in
+`config/target.exs` with your network:
 
 ```elixir
 config :vintage_net,
@@ -256,31 +345,34 @@ config :vintage_net,
   ]
 ```
 
-### 9. Build and burn
+Boards without an Ethernet port, such as the 3 A+ and the Zeros, need
+this. The `usb0` entry is a direct USB link to your machine on boards
+with a USB device port. It is enough for `ssh nerves.local`, but it
+gives the board no route to an NTP server or to `SERVER_IP`, so it
+does not replace WiFi here.
 
-The device's settings are read from the environment when the firmware
-is built (see `config/config.exs`):
+**Build and write.**
 
 ```sh
-export MIX_TARGET=rpi3a
-export MY_DEVICE_SERIAL=DEMO-0001
-export MY_DEVICE_ENROLL_URL=https://$SERVER_IP:4443/enroll
-export MY_DEVICE_CONTRACT_URL=https://$SERVER_IP:4443/.well-known/soot/contract
-export SOOT_ENROLLMENT_TOKEN=$(cat ../my_iot/priv/pki/devices/DEMO-0001/enrollment_token)
-
 mix deps.get
-mix firmware                       # about 40 MB
+mix firmware                       # 30 to 60 MB; the first build downloads the system
 mix burn                           # with the microSD card inserted
 ```
 
-Put the card in the Pi and power it.
+`mix burn` lists the removable drive it found and asks before it
+writes. Put the card in the board, connect the network cable if it
+uses one, and power it.
+
+A board that does not boot from a microSD card (a PC, a BeagleBone
+set to boot from its eMMC) takes the same image another way; its
+system's documentation says how.
 
 ### 10. Watch it arrive
 
-The Pi joins the WiFi, sets its clock over NTP, enrolls, fetches the
-contract, and starts sampling. The CPU and memory streams upload every
-five minutes, the disk stream every fifteen, so allow six or seven
-minutes after boot.
+A board joins the network, sets its clock over NTP, enrolls, fetches
+the contract, and starts sampling. The CPU and memory streams upload
+every five minutes, the disk stream every fifteen, so allow six or
+seven minutes after boot (or after the call in step 9a).
 
 On your machine, in `my_iot`:
 
@@ -298,8 +390,8 @@ ch "SELECT ts, device_id, sequence, load_1m FROM telemetry_cpu ORDER BY ts DESC 
 The same is in the admin UI, signed in as in step 6:
 
 * `http://localhost:4000/admin/devices` lists the five demo devices.
-  `DEMO-0001` turns from `bootstrapped` to `operational` when the Pi
-  has enrolled (reload the page to see it). Its serial is a link.
+  Yours turns from `bootstrapped` to `operational` when it has
+  enrolled (reload the page to see it). Its serial is a link.
 * The device's page shows its state, the bootstrap certificate it was
   built with and the operational certificate it was issued, one ingest
   session per stream with the time and size of the last upload, and
@@ -314,10 +406,11 @@ The device's page is also where you act on it. Quarantine makes the
 backend refuse its uploads (`403 device_not_operational`) until you
 press Unquarantine; Retire revokes its certificates for good, and asks
 first. On the telemetry page, Pause makes the backend refuse uploads to
-that one stream until you press Resume. The Pi keeps what it could not
-deliver and sends it once it is let in again.
+that one stream until you press Resume. The device keeps what it could
+not deliver and sends it once it is let in again.
 
-On the Pi (`ssh nerves.local`, or the address your router gave it):
+On the device (`ssh nerves.local` or the address your router gave the
+board; the `iex` session of step 9a):
 
 ```elixir
 MyDevice.Device.health()                    # on-device anomaly detection status
@@ -330,35 +423,46 @@ The last line uploads at once rather than in a batch; the row is in
 
 ## Troubleshooting
 
-**Nothing reaches the backend.** On the Pi, `RingLogger.next` shows the
-device's log.
+**Nothing reaches the backend.** On a board, `RingLogger.next` shows
+the device's log. On the host it is printed in the `iex` session.
 
 * `waiting for enrollment` and nothing after: the enroll request is
-  failing. From the Pi, `:gen_tcp.connect(~c"<SERVER_IP>", 4443, [])`
+  failing. From the device, `:gen_tcp.connect(~c"<SERVER_IP>", 4443, [])`
   tells you whether the port is reachable at all (firewall, wrong
   network, wrong address).
 * One `Certificate Expired` right after boot, then nothing more: the
-  Pi tried to enroll before its clock was set, so the server's
+  board tried to enroll before its clock was set, so the server's
   certificate looked like it was from the future. It retries and
   succeeds once NTP has answered. If it keeps repeating,
-  `NervesTime.synchronized?()` is `false`: the Pi cannot reach an NTP
-  server.
+  `NervesTime.synchronized?()` is `false`: the board cannot reach an
+  NTP server.
 * Another TLS or hostname error: the address in `MY_DEVICE_ENROLL_URL` is
   not the one the certificate from step 4 names, or the backend was
   started without the two `SOOT_TLS_*` variables from step 6.
 * `invalid_token` (HTTP 403) from `/enroll`: the token has been used.
-  Tokens work once. Rebuild with the next demo device: its files from
-  `priv/pki/devices/DEMO-0002/` in step 7 (delete
-  `rootfs_overlay/etc/soot/` first; the installer does not overwrite
-  existing files), and `MY_DEVICE_SERIAL=DEMO-0002` plus its token in
-  step 9.
-* Enrolled, but no rows: nothing is uploaded until the Pi's clock is
-  set. `NervesTime.synchronized?()` must be `true`; it needs to reach
-  an NTP server.
+  Tokens work once. Take the next demo device as described at the end
+  of step 7 and build again.
+* Enrolled, but no rows: nothing is uploaded until the board's clock
+  is set. `NervesTime.synchronized?()` must be `true`; it needs to
+  reach an NTP server.
+
+**The board does not get on the network.** `VintageNet.info` on the
+board lists each interface and its state. Without a network you reach
+its console on HDMI, a serial port or the USB link, depending on the
+board.
 
 **`mix firmware` fails with "Unexpected executable format".** A
-dependency was compiled for another target or for the host earlier.
-`rm -rf _build/rpi3a_dev` and run `mix firmware` again.
+dependency in the build directory was compiled for another
+architecture: for the host, or for a different system under the same
+target name. Remove the target's build directory,
+`rm -rf _build/${MIX_TARGET}_dev`, and run `mix firmware` again.
+
+**`mix firmware` says `$NERVES_SYSTEM is not set`.** `MIX_TARGET`
+names a target that `mix.exs` does not list. `rpi3a` is missing from
+projects generated before `soot_device` added it: run
+`mix deps.update soot_device` and `mix soot_device.install --yes` (it
+adds the target and its system to `mix.exs` and leaves the rest), then
+`mix deps.get`.
 
 **`mix soot_device.install` reports "File already exists".** You have
 an older `soot_device`; `mix deps.update soot_device` and run it
@@ -373,7 +477,7 @@ the enrollment token are compiled into the firmware. Change them, then
 `docker compose -p soot -f soot/scripts/docker-compose.base.yml down -v`,
 delete the `my_iot` directory, and begin again at step 1. A device
 that has already enrolled keeps its identity on its data partition, so
-burn the card again as well.
+burn the card again as well; for the host run, delete `host_data/`.
 
 ## Where to go from here
 
@@ -384,5 +488,9 @@ burn the card again as well.
 * The matching stream declarations on the backend are under
   `lib/my_iot/telemetry/`. After changing one, run
   `mix soot_telemetry.migrate` and `mix soot.contracts.build` again.
+* `mix test` in `my_device` runs the generated host tests against an
+  in-process backend. The project also has a `qemu_aarch64` target and
+  QEMU tests (`mix test --include qemu`) for running the firmware
+  without a board.
 * MQTT, device shadow and commands: the "MQTT broker" section of the
   [README](../README.md).

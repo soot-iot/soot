@@ -12,6 +12,16 @@ Nothing has been released since 0.1.0; the package is used from GitHub
 are created with `mix igniter.new ... --install soot` (`mix
 soot.install`).
 
+### Changed — the setup guide is no longer specific to one board
+- The Raspberry Pi 3 A+ guide is now `docs/FIRST-DEVICE.md`, a general first
+  device guide: the same backend steps, then the device either as a
+  process on the build machine (new step 9a) or as firmware for any
+  target of the generated project (step 9b: choosing `MIX_TARGET`,
+  wired Ethernet or WiFi, build and burn). The Raspberry Pi 3 A+ no
+  longer needs a `mix.exs` edit: `mix soot_device.install` adds the
+  `rpi3a` target. The guide says what was run where: everything on the
+  host and on a 3 A+, firmware builds only for the other targets.
+
 ### Added — admin UI that shows the data and acts on it
 - `mix soot.install` now generates (through `soot_admin.install`) a
   telemetry page that reads the latest rows of every stream from
@@ -19,9 +29,9 @@ soot.install`).
   unquarantine and retire a device, revoke a certificate and pause or
   resume a stream. See the `soot_admin` CHANGELOG, also for how an
   existing generated project gets them.
-- `docs/RPI3A-GUIDE.md`: step 6 spells out the sign-in (magic link in
+- `docs/FIRST-DEVICE.md`: step 6 spells out the sign-in (magic link in
   `/dev/mailbox`), step 10 says what to look at in the admin UI once
-  the Pi uploads and what Quarantine, Retire and Pause do to it.
+  the device uploads and what Quarantine, Retire and Pause do to it.
 - `scripts/integration_e2e.sh` `device-flow` ends by loading
   `/admin/telemetry` and the device's page as the signed-in admin and
   checking they show the uploaded rows and the operational device.
