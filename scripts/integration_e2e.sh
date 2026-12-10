@@ -650,13 +650,20 @@ check_admin_shows_device() {
   rows="$(grep -o 'id="soot-telemetry-stream-outdoor_temperature-count"[^>]*>[^<]*' <<< "$flat" | grep -o '[0-9]\+' | tail -1)"
   [[ "${rows:-0}" -ge 1 ]] || fail "/admin/telemetry counts '${rows:-}' rows in outdoor_temperature, expected at least 1"
 
-  # The rows were uploaded a moment ago, so the chart of the last hour
-  # has something drawn: a line, or dots for lone samples.
-  grep -o '<figure id="soot-telemetry-stream-outdoor_temperature-chart-celsius".*</figure>' <<< "$flat" \
-    | grep -q 'class="soot-chart-\(line\|dots\)"' \
-    || fail "/admin/telemetry draws nothing in the chart of outdoor_temperature.celsius"
+  grep -q 'id="soot-telemetry-stream-outdoor_temperature-chart-celsius"' "$page" \
+    || fail "/admin/telemetry has no chart of outdoor_temperature.celsius"
   grep -q 'id="soot-telemetry-tab-cpu"' "$page" \
     || fail "/admin/telemetry does not offer the cpu stream as a tab"
+
+  # The cpu rows were built from Mobius windows a moment ago (the
+  # test's outdoor_temperature rows carry no time of their own), so the
+  # chart of the last hour has something drawn: a line, or dots for
+  # lone samples.
+  code="$(curl -s -b "$jar" -o "$page" -w '%{http_code}' "$base/admin/telemetry?stream=cpu")"
+  [[ "$code" == 200 ]] || fail "GET /admin/telemetry?stream=cpu answered $code"
+  tr -d '\n' < "$page" | grep -o '<figure[^>]*id="soot-telemetry-stream-cpu-chart-load_1m".*</figure>' \
+    | grep -q 'class="soot-chart-\(line\|dots\)"' \
+    || fail "/admin/telemetry draws nothing in the chart of cpu.load_1m"
 
   id="$(psql_value "SELECT id FROM devices WHERE serial = '$serial'")"
   code="$(curl -s -b "$jar" -o "$page" -w '%{http_code}' "$base/admin/devices/$id")"
@@ -678,7 +685,7 @@ check_admin_shows_device() {
   # device's report is shown, and the declared command has a button.
   grep -q 'id="soot-shadow-mqtt"[^>]*>MQTT connected' <<< "$flat" \
     || fail "the device page of $serial does not show the backend as connected to the broker"
-  grep -o '<tr id="soot-shadow-attribute-firmware_version">.*</tr>' <<< "$flat" | grep -q 'e2e-1\.0\.' \
+  grep -o '<tr[^>]*id="soot-shadow-attribute-firmware_version".*</tr>' <<< "$flat" | grep -q 'e2e-1\.0\.' \
     || fail "the shadow panel of $serial does not show the firmware_version the device reported"
   grep -q 'id="soot-shadow-set-identify"' "$page" \
     || fail "the shadow panel of $serial has no control to set the desired identify"
@@ -691,7 +698,7 @@ check_admin_shows_device() {
   if grep -q 'role="alert"' "$page"; then
     fail "/admin/segments/cpu_five_minute reports an error reading the segment from ClickHouse"
   fi
-  tr -d '\n' < "$page" | grep -o '<figure id="soot-segment-chart-samples".*</figure>' \
+  tr -d '\n' < "$page" | grep -o '<figure[^>]*id="soot-segment-chart-samples".*</figure>' \
     | grep -q 'class="soot-chart-\(line\|dots\)"' \
     || fail "/admin/segments/cpu_five_minute draws nothing in the chart of the samples metric"
 

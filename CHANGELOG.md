@@ -39,6 +39,9 @@ soot.install`).
   sees nothing under `priv/pki`; `device-flow` checks the charts, the
   shadow panel and the segment page of the admin UI.
 - The generated `phoenix_test` admin suite also mounts a segment page.
+- The device and certificate tables read one page at a time: the
+  primary read of `soot_core`'s Device and `ash_pki`'s Certificate
+  resource now supports pagination (they used to load every row).
 
 ### Fixed
 - The `install_soot` migration failed `mix format --check-formatted`
