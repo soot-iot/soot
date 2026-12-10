@@ -74,7 +74,7 @@
   "slugify": {:hex, :slugify, "1.3.1", "0d3b8b7e5c1eeaa960e44dce94382bee34a39b3ea239293e457a9c5b47cc6fd3", [:mix], [], "hexpm", "cb090bbeb056b312da3125e681d98933a360a70d327820e4b7f91645c4d8be76"},
   "snabbkaffe": {:hex, :snabbkaffe, "1.0.10", "9be2f54f61fc6862391b666b2b5b76c3fa53598e2989a17cef1b48cf347a8a63", [:rebar3], [], "hexpm", "70a98df36ae756908d55b5770891d443d63c903833e3e87d544036e13d4fac26"},
   "sobelow": {:hex, :sobelow, "0.19.0", "4cb8f53e56c59db25bc0453e97b8efb174bd14d4cbf0e0a324f3d4a5a8125df7", [:mix], [{:jason, "~> 1.0", [hex: :jason, repo: "hexpm", optional: false]}], "hexpm", "8d99af19f261075b790a356c41ac95a3c9bf6b0daf8f31babdb2114cb72275e5"},
-  "soot_admin": {:git, "https://github.com/soot-iot/soot_admin.git", "bf3f5efb7507163449cc57f35825f959adb38ba9", [branch: "main"]},
+  "soot_admin": {:git, "https://github.com/soot-iot/soot_admin.git", "73510cbccff3117d0870e8c27968ba108e08e5bd", [branch: "main"]},
   "soot_contracts": {:git, "https://github.com/soot-iot/soot_contracts.git", "efa38d06b7ffd8f90457532ebc9a36c15b97f870", [branch: "main"]},
   "soot_core": {:git, "https://github.com/soot-iot/soot_core.git", "d8fa8b36f20d438190992a8b129c33ab58ca5966", [branch: "main"]},
   "soot_segments": {:git, "https://github.com/soot-iot/soot_segments.git", "c673f24f8723c1ecaade461ec18dde524059593d", [branch: "main"]},
