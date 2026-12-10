@@ -135,15 +135,17 @@ The `ash_*` prefix is reserved for genuinely independent Ash extensions — pack
 **Device state machine** (using `AshStateMachine`):
 
 ```
-unprovisioned → bootstrapped → operational ⇄ quarantined
-                                    ↓
-                                 retired
+unprovisioned → bootstrapped → operational
+                     ⇅              ⇅
+                     └─ quarantined ─┘
 ```
+
+`bootstrapped`, `operational` and `quarantined` devices can be retired.
 
 - `unprovisioned`: in DB, no cert.
 - `bootstrapped`: has a bootstrap cert valid only for `/enroll` endpoint.
 - `operational`: has an operational cert; full telemetry and command rights per policy.
-- `quarantined`: connection rejected at policy layer; cert not yet revoked. Fast kill switch.
+- `quarantined`: connection rejected at policy layer; cert not yet revoked. Fast kill switch. `unquarantine` returns the device to where it was: `operational` if it has enrolled (it has an `operational_certificate_id`), `bootstrapped` if it has not, so that it can still enroll.
 - `retired`: end-of-life; cert revoked, retained for audit.
 
 **Enrollment endpoint:**

@@ -448,8 +448,9 @@ is disabled.
 
 The device's page is also where you act on it. Quarantine makes the
 backend refuse its uploads (`403 device_not_operational`) until you
-press Unquarantine; Retire revokes its certificates for good, and asks
-first. On the telemetry page, Pause makes the backend refuse uploads to
+press Unquarantine (a device quarantined before it enrolled goes back
+to waiting for its enrollment); Retire revokes its certificates for
+good, and asks first. On the telemetry page, Pause makes the backend refuse uploads to
 that one stream until you press Resume. The device keeps what it could
 not deliver and sends it once it is let in again.
 

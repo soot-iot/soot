@@ -77,6 +77,15 @@ defmodule Mix.Tasks.Soot.Install.Docs do
       * On the generated `User`: `:role`, `:tenant_id`, an
         admin-provisioning action, and public registration disabled.
 
+    ## Running it again
+
+    `mix soot.install` can be run again in a project it was run in
+    before, for instance after updating the Soot libraries: what
+    exists is left as it is (the generated modules, the secrets in
+    `config/dev.exs` and `config/test.exs`, the policies on `User`),
+    and only what a newer installer adds is written. On a project
+    nothing has changed in, a second run changes nothing.
+
     ## Example
 
     ```bash
@@ -326,11 +335,110 @@ if Code.ensure_loaded?(Igniter) do
             re-apply it.
             """)
 
+          task == "ash.install" ->
+            keep_generated_secrets(igniter, fn igniter ->
+              Igniter.compose_task(igniter, task, child_argv(task, argv, options))
+            end)
+
           true ->
             Igniter.compose_task(igniter, task, child_argv(task, argv, options))
         end
       end)
     end
+
+    # `ash.install` writes a new random `config :ash,
+    # keyset_signing_secret:` into config/dev.exs and config/test.exs
+    # every time it runs, replacing the one it wrote before. On a
+    # project that already has one, running the installer again would
+    # change a secret (and the files) for nothing, so whatever value the
+    # two files hold before `ash.install` is put back after it.
+    @secret_files ["config/dev.exs", "config/test.exs"]
+    @secret_key :keyset_signing_secret
+
+    defp keep_generated_secrets(igniter, compose) do
+      {igniter, kept} =
+        Enum.reduce(@secret_files, {igniter, []}, fn path, {igniter, kept} ->
+          case existing_secrets(igniter, path) do
+            {igniter, []} -> {igniter, kept}
+            {igniter, values} -> {igniter, [{path, values} | kept]}
+          end
+        end)
+
+      Enum.reduce(kept, compose.(igniter), fn {path, values}, igniter ->
+        Igniter.update_elixir_file(igniter, path, &{:ok, put_secrets(&1, values)})
+      end)
+    end
+
+    # Every value of `keyset_signing_secret` in the file, in order.
+    defp existing_secrets(igniter, path) do
+      if Igniter.exists?(igniter, path) do
+        igniter = Igniter.include_existing_file(igniter, path)
+
+        case Rewrite.source(igniter.rewrite, path) do
+          {:ok, source} ->
+            {_zipper, values} =
+              source
+              |> Rewrite.Source.get(:quoted)
+              |> Sourceror.Zipper.zip()
+              |> Sourceror.Zipper.traverse([], fn zipper, values ->
+                case secret_value(zipper) do
+                  {:ok, at_value} -> {zipper, [Sourceror.Zipper.node(at_value) | values]}
+                  :error -> {zipper, values}
+                end
+              end)
+
+            {igniter, Enum.reverse(values)}
+
+          _ ->
+            {igniter, []}
+        end
+      else
+        {igniter, []}
+      end
+    end
+
+    # Puts `values` back, one per place the file sets the secret. A file
+    # that sets it in a different number of places than before is left
+    # as the installer wrote it.
+    defp put_secrets(zipper, values) do
+      {restored, rest} =
+        zipper
+        |> Sourceror.Zipper.topmost()
+        |> Sourceror.Zipper.traverse(values, fn zipper, values ->
+          case {secret_value(zipper), values} do
+            {:error, values} ->
+              {zipper, values}
+
+            {{:ok, at_value}, [value | rest]} ->
+              {at_value |> Sourceror.Zipper.replace(value) |> Sourceror.Zipper.up(), rest}
+
+            {{:ok, _at_value}, _none_left} ->
+              {zipper, :more_than_before}
+          end
+        end)
+
+      if rest == [], do: restored, else: zipper
+    end
+
+    # The zipper at the value when `zipper` is at a place that sets the
+    # secret: `keyset_signing_secret: value` in a keyword list, or
+    # `config :ash, :keyset_signing_secret, value`.
+    defp secret_value(zipper) do
+      if secret_node?(Sourceror.Zipper.node(zipper)) do
+        {:ok, zipper |> Sourceror.Zipper.down() |> Sourceror.Zipper.rightmost()}
+      else
+        :error
+      end
+    end
+
+    defp secret_node?({:config, _, [app, key, _value]}),
+      do: literal(app) == :ash and literal(key) == @secret_key
+
+    defp secret_node?({key, _value}), do: literal(key) == @secret_key
+    defp secret_node?(_), do: false
+
+    defp literal({:__block__, _, [value]}), do: value
+    defp literal(value), do: value
 
     defp task_available?(task) do
       Mix.Task.get(task) != nil
@@ -1074,7 +1182,24 @@ if Code.ensure_loaded?(Igniter) do
           upsert_identity :unique_email
         end
         """)
-        |> Ash.Resource.Igniter.add_policy(
+        |> add_register_admin_policy(user_module)
+        |> disable_registration_in_user(user_module)
+      else
+        igniter
+      end
+    end
+
+    # `Ash.Resource.Igniter.add_policy/4` appends whether or not the
+    # resource already has the policy, so it is only called for a User
+    # without a policy on `:register_admin`.
+    @register_admin_policy ~r/\bpolicy\s*\(?\s*action\s*\(?\s*:register_admin\b/
+
+    defp add_register_admin_policy(igniter, user_module) do
+      if module_source(igniter, user_module) =~ @register_admin_policy do
+        igniter
+      else
+        Ash.Resource.Igniter.add_policy(
+          igniter,
           user_module,
           quote(do: action(:register_admin)),
           quote do
@@ -1082,9 +1207,13 @@ if Code.ensure_loaded?(Igniter) do
             authorize_if(actor_attribute_equals(:role, :admin))
           end
         )
-        |> disable_registration_in_user(user_module)
-      else
-        igniter
+      end
+    end
+
+    defp module_source(igniter, module) do
+      case Igniter.Project.Module.find_module(igniter, module) do
+        {:ok, {_igniter, source, _zipper}} -> Rewrite.Source.get(source, :content)
+        {:error, _igniter} -> ""
       end
     end
 

@@ -12,6 +12,21 @@ Nothing has been released since 0.1.0; the package is used from GitHub
 are created with `mix igniter.new ... --install soot` (`mix
 soot.install`).
 
+### Fixed — `mix soot.install` can be run a second time
+- A second `mix soot.install --yes` on a project it had installed into
+  replaced `config :ash, keyset_signing_secret:` in `config/dev.exs` and
+  `config/test.exs` with new random values (`ash.install` writes one on
+  every run) and appended a second `policy action(:register_admin)` to
+  the generated `User`. The installer now puts back the secret the two
+  files held before `ash.install` ran and adds the policy only to a
+  `User` that has none on `:register_admin`. On an untouched generated
+  project a second run changes nothing.
+- `scripts/integration_e2e.sh`: `gen-backend` commits the generated
+  project, runs `mix soot.install --yes` again and fails on any change.
+- `docs/SPEC.md`, `docs/FIRST-DEVICE.md`: `unquarantine` returns a
+  device to the state it was quarantined in (`soot_core`): one that had
+  not enrolled goes back to `bootstrapped`, not to `operational`.
+
 ### Changed — the setup guide is no longer specific to one board
 - The Raspberry Pi 3 A+ guide is now `docs/FIRST-DEVICE.md`, a general first
   device guide: the same backend steps, then the device either as a

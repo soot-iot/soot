@@ -12,7 +12,8 @@
 # Stages (`all` runs them in this order):
 #
 #   setup          docker compose up (postgres, clickhouse, broker)
-#   gen-backend    mix igniter.new my_iot --with phx.new --install gettext@1.0.2,soot@...
+#   gen-backend    mix igniter.new my_iot --with phx.new --install gettext@1.0.2,soot@...,
+#                  then mix soot.install --yes again, which must change nothing
 #   seed           ash.setup, ash_pki.init, soot.seed --demo,
 #                  soot_telemetry.migrate (ClickHouse tables),
 #                  soot_segments.migrate (the cpu rollup), a server
@@ -238,6 +239,23 @@ stage_gen_backend() {
   # `mix format` leaves it.
   log "mix format --check-formatted (generated project)"
   mix format --check-formatted
+
+  # The installer can be run again (after a library upgrade, say): on
+  # the project it has just generated a second run changes nothing. The
+  # project as it is now is committed first, so that the edits made
+  # above do not count.
+  log "mix soot.install --yes a second time: expecting no change"
+  [[ -d .git ]] || git init -q
+  git add -A
+  git -c user.name=soot-e2e -c user.email=soot-e2e@localhost \
+      commit -q --allow-empty -m "soot-e2e: before the second mix soot.install"
+  mix soot.install --yes
+  if [[ -n "$(git status --porcelain)" ]]; then
+    git status --short >&2
+    git --no-pager diff >&2
+    fail "a second mix soot.install --yes changed the generated project"
+  fi
+  mix compile --warnings-as-errors
 }
 
 # --------------------------------------------------------------------

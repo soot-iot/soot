@@ -823,4 +823,118 @@ defmodule Mix.Tasks.Soot.InstallTest do
       assert diff(result, only: "config/config.exs") =~ "config :test, Test.Mqtt, resources: []"
     end
   end
+
+  # A project the installer has already been run in. Under Igniter's
+  # test mode the authentication installers are skipped, so the `User`
+  # they generate is given here.
+  describe "a second run" do
+    @user """
+    defmodule Test.Accounts.User do
+      use Ash.Resource,
+        otp_app: :test,
+        domain: Test.Accounts,
+        authorizers: [Ash.Policy.Authorizer]
+
+      policies do
+        policy always() do
+          forbid_if always()
+        end
+      end
+
+      attributes do
+        uuid_primary_key :id
+        attribute :email, :ci_string, allow_nil?: false, public?: true
+      end
+
+      actions do
+        defaults [:read]
+      end
+
+      identities do
+        identity :unique_email, [:email]
+      end
+    end
+    """
+
+    defp installed_project do
+      test_project(
+        files: %{
+          "lib/test_web/endpoint.ex" => @endpoint,
+          "lib/test_web/router.ex" => @router,
+          "lib/test/accounts/user.ex" => @user
+        }
+      )
+      |> Igniter.Project.Application.create_app(Test.Application)
+      |> apply_igniter!()
+      |> include_project_files()
+      |> Igniter.compose_task("soot.install", [])
+      |> apply_igniter!()
+      |> include_project_files()
+    end
+
+    # See `setup_project/0`: module discovery only finds what is included.
+    defp include_project_files(igniter) do
+      (igniter.assigns[:test_files] || %{})
+      |> Map.keys()
+      |> Enum.filter(&(Path.extname(&1) in [".ex", ".exs"]))
+      |> Enum.reduce(igniter, &Igniter.include_existing_file(&2, &1))
+    end
+
+    defp content(igniter, path), do: igniter.assigns[:test_files][path]
+
+    test "the first run gives the User its register_admin policy and the project its secrets" do
+      project = installed_project()
+
+      assert content(project, "lib/test/accounts/user.ex") =~
+               ~r/policy action\(?\s?:register_admin\)? do/
+
+      assert content(project, "config/dev.exs") =~ ~r/keyset_signing_secret: "[^"]{40,}"/
+      assert content(project, "config/test.exs") =~ ~r/keyset_signing_secret: "[^"]{40,}"/
+    end
+
+    test "changes nothing" do
+      installed_project()
+      |> Igniter.compose_task("soot.install", [])
+      |> assert_unchanged()
+    end
+
+    test "keeps the keyset signing secrets ash.install generated" do
+      project = installed_project()
+      again = project |> Igniter.compose_task("soot.install", []) |> apply_igniter!()
+
+      for path <- ["config/dev.exs", "config/test.exs"] do
+        assert content(again, path) == content(project, path)
+      end
+    end
+
+    test "keeps a secret written as `config :ash, :keyset_signing_secret, value`" do
+      project = installed_project()
+      files = project.assigns[:test_files]
+
+      rewritten =
+        Regex.replace(~r/,\s*keyset_signing_secret: "[^"]+"/, files["config/test.exs"], "") <>
+          ~s|\nconfig :ash, :keyset_signing_secret, String.duplicate("k", 44)\n|
+
+      refute rewritten =~ "keyset_signing_secret:"
+
+      again =
+        test_project(files: Map.put(files, "config/test.exs", rewritten))
+        |> include_project_files()
+        |> Igniter.compose_task("soot.install", [])
+
+      assert_unchanged(again, ["config/dev.exs", "config/test.exs", "lib/test/accounts/user.ex"])
+    end
+
+    test "does not add a second register_admin policy" do
+      again = installed_project() |> Igniter.compose_task("soot.install", []) |> apply_igniter!()
+
+      policies =
+        Regex.scan(
+          ~r/policy action\(?\s?:register_admin\)? do/,
+          content(again, "lib/test/accounts/user.ex")
+        )
+
+      assert length(policies) == 1
+    end
+  end
 end

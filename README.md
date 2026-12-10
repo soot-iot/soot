@@ -373,7 +373,7 @@ SKIP_FIRMWARE=1 ./scripts/integration_e2e.sh all
 | Stage | What it proves |
 |---|---|
 | `setup` | Postgres, ClickHouse and the broker start (`docker compose`) |
-| `gen-backend` | the Quickstart's `mix igniter.new ... --install soot` works from nothing and the result compiles without warnings |
+| `gen-backend` | the Quickstart's `mix igniter.new ... --install soot` works from nothing and the result compiles without warnings; a second `mix soot.install --yes` on that project changes nothing |
 | `seed` | `ash.setup` (two migrations, `install_soot` and its extensions), `ash_pki.init`, `soot.seed --demo`, `soot_telemetry.migrate`, `soot_segments.migrate` (and a second run that reports `up to date`), a broker certificate from `ash_pki.gen.cert`, `soot.contracts.build` (the bundle carries `broker.json` and the `ping` command), `soot.broker.gen_config` and `ash_mqtt.gen.emqx_auth` all run against real services |
 | `backend-tests` | `mix soot.gen.phoenix_test` and the generated project's test suite |
 | `start-backend` | the app boots; the device listener refuses a client without a certificate; `/broker/auth` needs its secret; `/crl` serves a CRL signed by the intermediate CA; the seeded admin signs in by magic link (taken from `/dev/mailbox`) and `/admin` renders |
