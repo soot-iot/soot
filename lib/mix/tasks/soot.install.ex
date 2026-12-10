@@ -335,16 +335,16 @@ if Code.ensure_loaded?(Igniter) do
             re-apply it.
             """)
 
-          task == "ash.install" ->
-            keep_generated_secrets(igniter, fn igniter ->
-              Igniter.compose_task(igniter, task, child_argv(task, argv, options))
-            end)
-
           true ->
-            Igniter.compose_task(igniter, task, child_argv(task, argv, options))
+            compose_child(igniter, task, child_argv(task, argv, options))
         end
       end)
     end
+
+    defp compose_child(igniter, "ash.install" = task, argv),
+      do: keep_generated_secrets(igniter, &Igniter.compose_task(&1, task, argv))
+
+    defp compose_child(igniter, task, argv), do: Igniter.compose_task(igniter, task, argv)
 
     # `ash.install` writes a new random `config :ash,
     # keyset_signing_secret:` into config/dev.exs and config/test.exs
@@ -375,26 +375,26 @@ if Code.ensure_loaded?(Igniter) do
         igniter = Igniter.include_existing_file(igniter, path)
 
         case Rewrite.source(igniter.rewrite, path) do
-          {:ok, source} ->
-            {_zipper, values} =
-              source
-              |> Rewrite.Source.get(:quoted)
-              |> Sourceror.Zipper.zip()
-              |> Sourceror.Zipper.traverse([], fn zipper, values ->
-                case secret_value(zipper) do
-                  {:ok, at_value} -> {zipper, [Sourceror.Zipper.node(at_value) | values]}
-                  :error -> {zipper, values}
-                end
-              end)
-
-            {igniter, Enum.reverse(values)}
-
-          _ ->
-            {igniter, []}
+          {:ok, source} -> {igniter, secrets_in(Rewrite.Source.get(source, :quoted))}
+          _ -> {igniter, []}
         end
       else
         {igniter, []}
       end
+    end
+
+    defp secrets_in(quoted) do
+      {_zipper, values} =
+        quoted
+        |> Sourceror.Zipper.zip()
+        |> Sourceror.Zipper.traverse([], fn zipper, values ->
+          case secret_value(zipper) do
+            {:ok, at_value} -> {zipper, [Sourceror.Zipper.node(at_value) | values]}
+            :error -> {zipper, values}
+          end
+        end)
+
+      Enum.reverse(values)
     end
 
     # Puts `values` back, one per place the file sets the secret. A file
