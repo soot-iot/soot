@@ -582,9 +582,9 @@ Quarantine does not take the device off this broker. Mosquitto checks
 the certificate and nothing else, so a quarantined device stays
 connected and still answers `ping`; what the backend does is refuse
 its uploads and stop storing what it reports on its shadow. EMQX asks
-the backend at every connect and refuses a quarantined or retired
-device; with Mosquitto you would give the broker the CA's revocation
-list (`crlfile`). The "MQTT broker" section
+the backend when a device connects (and keeps the answer for a minute)
+and refuses a quarantined or retired device; with Mosquitto you would
+give the broker the CA's revocation list (`crlfile`). The "MQTT broker" section
 of the [README](../README.md) lists what each broker enforces.
 
 On the device (`ssh nerves.local` or the address your router gave the

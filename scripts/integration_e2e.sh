@@ -1032,12 +1032,16 @@ stage_qemu_flow() {
     || qemu_fail "no cpu batch of $QEMU_SERIAL arrived in ClickHouse within seven minutes"
   log "ClickHouse holds $(clickhouse_client -q "SELECT count() FROM telemetry_cpu WHERE device_id = '$device_id'") cpu row(s) of the device"
 
-  # A quarantined device. EMQX asks the backend at every connect, so it
-  # is refused; Mosquitto cannot ask (see the README) and is not tested
-  # for it.
+  # A quarantined device. EMQX asks the backend when a client connects,
+  # so it is refused; Mosquitto cannot ask (see the README) and is not
+  # tested for it. EMQX keeps the backend's answer for a minute
+  # (authentication_settings.node_cache, on by default), so the test
+  # waits that minute out before each reconnect.
   if [[ "$BROKER" == emqx ]]; then
     backend_as_admin 'SootCore.device().quarantine(device, actor: admin) |> elem(0)' | grep -q '^:ok$' \
       || qemu_fail "could not quarantine $QEMU_SERIAL"
+    log "$QEMU_SERIAL quarantined; waiting out EMQX's authentication cache (65s)"
+    sleep 65
     device_eval 'SootDeviceProtocol.MQTT.Client.reconnect(MyDevice.Device.Runtime.MQTT)' >/dev/null || true
     sleep 5
     if device_connected; then
@@ -1045,6 +1049,7 @@ stage_qemu_flow() {
     fi
     backend_as_admin 'SootCore.device().unquarantine(device, actor: admin) |> elem(0)' | grep -q '^:ok$' \
       || qemu_fail "could not release $QEMU_SERIAL from quarantine"
+    sleep 65
     device_eval 'SootDeviceProtocol.MQTT.Client.reconnect(MyDevice.Device.Runtime.MQTT)' >/dev/null || true
     wait_until 120 device_connected \
       || qemu_fail "the device did not get back onto the broker after being released from quarantine"
