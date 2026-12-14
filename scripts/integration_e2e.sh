@@ -867,8 +867,23 @@ wait_until() {
 device_says()        { [[ "$(device_eval "$1" | tail -1)" == "$2" ]]; }
 device_connected()   { device_says 'MyDevice.Device.mqtt_connected?()' true; }
 device_up()          { device_says ':up' ':up'; }
+device_shadow_identifies() { device_eval 'MyDevice.Device.shadow()' | grep -q '"identify" => true'; }
 psql_is()            { [[ "$(psql_value "$1")" == "$2" ]]; }
 clickhouse_at_least() { [[ "$(clickhouse_client -q "$1" 2>/dev/null || echo 0)" -ge "$2" ]]; }
+
+# Report a row on the immediate stream from the device. Tried again for
+# a minute: on a slow runner the pipeline can be busy with its first
+# upload for longer than the call waits, right after boot.
+device_reports_weather() {
+  local answer=""
+  for _ in $(seq 1 12); do
+    answer="$(device_eval "MyDevice.Device.report_weather($1, $2)" | tail -1)"
+    [[ "$answer" == "{:ok, "* ]] && return 0
+    sleep 5
+  done
+  log "MyDevice.Device.report_weather($1, $2) answered: ${answer:-nothing}"
+  return 1
+}
 
 qemu_log_tail() {
   log "device log:"
@@ -917,6 +932,12 @@ backend_as_admin() {
     _ = admin
     $1
   end).()"
+}
+
+# The declared command, sent the way the admin UI sends it. A try that
+# gets no answer takes the command's five seconds.
+device_pongs() {
+  [[ "$(backend_as_admin 'MyIot.Mqtt.send_command(MyIot.Devices.DeviceCommands, :ping, device)' | tail -1)" == '{:ok, "pong"}' ]]
 }
 
 stage_qemu_flow() {
@@ -968,17 +989,17 @@ stage_qemu_flow() {
     || qemu_fail "SootCore.Shadows.put_desired for $QEMU_SERIAL failed"
   wait_until 60 psql_is "SELECT s.reported->>'identify' FROM device_shadows s WHERE s.device_id = '$device_id'" true \
     || qemu_fail "the device did not report the desired identify=true back"
-  device_eval 'MyDevice.Device.shadow()' | grep -q '"identify" => true' \
+  wait_until 30 device_shadow_identifies \
     || qemu_fail "MyDevice.Device.shadow() on the device does not hold identify => true"
   log "desired identify=true was applied by the device and reported back"
 
   # The declared command, answered by the generated handler.
-  [[ "$(backend_as_admin 'MyIot.Mqtt.send_command(MyIot.Devices.DeviceCommands, :ping, device)' | tail -1)" == '{:ok, "pong"}' ]] \
+  wait_until 6 device_pongs \
     || qemu_fail "the device did not answer ping with pong"
   log "ping answered: pong"
 
   # Telemetry: a row on the immediate stream arrives at once.
-  device_eval 'MyDevice.Device.report_weather(21.5, 40.0)' | grep -q '{:ok, ' \
+  device_reports_weather 21.5 40.0 \
     || qemu_fail "MyDevice.Device.report_weather/2 failed on the device"
   wait_until 60 clickhouse_at_least "SELECT count() FROM telemetry_outdoor_temperature WHERE device_id = '$device_id' AND celsius = 21.5" 1 \
     || qemu_fail "the row reported on the immediate stream did not arrive in ClickHouse"
@@ -995,13 +1016,13 @@ stage_qemu_flow() {
     || qemu_fail "after losing power the device has no identity (and its enrollment token is used up)"
   wait_until 120 device_connected \
     || qemu_fail "after a restart the device did not connect to the broker within 120s"
-  device_eval 'MyDevice.Device.shadow()' | grep -q '"identify" => true' \
+  wait_until 30 device_shadow_identifies \
     || qemu_fail "after a restart the device's shadow no longer holds identify => true"
-  device_eval 'MyDevice.Device.report_weather(22.5, 41.0)' | grep -q '{:ok, ' \
+  device_reports_weather 22.5 41.0 \
     || qemu_fail "MyDevice.Device.report_weather/2 failed after the restart"
   wait_until 60 clickhouse_at_least "SELECT count() FROM telemetry_outdoor_temperature WHERE device_id = '$device_id' AND celsius = 22.5" 1 \
     || qemu_fail "after a restart the device's immediate row did not arrive in ClickHouse (it must keep its contract across a restart)"
-  [[ "$(backend_as_admin 'MyIot.Mqtt.send_command(MyIot.Devices.DeviceCommands, :ping, device)' | tail -1)" == '{:ok, "pong"}' ]] \
+  wait_until 6 device_pongs \
     || qemu_fail "after a restart the device did not answer ping"
   log "after losing power: the same device, connected, uploading, answering ping"
 

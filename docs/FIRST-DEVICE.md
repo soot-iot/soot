@@ -1,34 +1,41 @@
 # A first device, end to end
 
-A backend on your own machine and one device that enrolls with it and
-uploads telemetry. The device is a Nerves board (a Raspberry Pi, a
-BeagleBone, a PC) or, if you have no hardware at hand, a process on
-the same machine. About an hour with a board, most of it waiting for
-builds.
+A backend on your own machine and one device that enrolls with it,
+uploads telemetry and is on MQTT: it reports its shadow, takes a desired
+state from the backend and answers a command. The device is a Nerves
+board (a Raspberry Pi, a BeagleBone, a PC), the same firmware in a QEMU
+virtual machine, or, quickest, a process on the same machine. About an
+hour with a board, most of it waiting for builds.
 
 **How far this has been tested.** Every backend command below was run
 on Linux with Elixir 1.20 / OTP 29, with a server certificate issued
-for an IP address.
+for an IP address and Mosquitto 2.1 as the broker.
 
-* Device on the build machine (step 9a): the whole flow. It enrolled,
-  fetched the contract, and its CPU, memory and disk batches and a row
-  on the immediate stream arrived in ClickHouse.
-* Raspberry Pi 3 A+ (`rpi3a`): the whole flow on a physical board. It
-  joined the WiFi, set its clock, enrolled, fetched the contract and
-  uploaded CPU, memory and disk batches, with the backend on another
-  subnet of the same network. On-device health detection ran.
+* Firmware in QEMU (`qemu_aarch64`, step 9c): the whole flow. It
+  enrolled, fetched the contract, connected to the broker over mutual
+  TLS with the certificate enrollment issued it, and reported its
+  shadow; a desired `identify` set in the admin UI came back as
+  reported ("in sync"), and `ping` sent from the admin UI was answered.
+  Its CPU, memory and disk batches and a row on the immediate stream
+  arrived in ClickHouse. With the broker stopped at boot it uploaded
+  all the same and connected once the broker was back; it reconnected
+  after a broker restart; after a restart of its own it carried on as
+  the same device. The integration test (`scripts/integration_e2e.sh`,
+  stage `qemu-flow`) repeats most of this on every push, with Mosquitto
+  and with EMQX.
+* Device on the build machine (step 9a): the whole flow, MQTT included.
+* Raspberry Pi 3 A+ (`rpi3a`): on a physical board, everything except
+  MQTT. It joined the WiFi, set its clock, enrolled, fetched the
+  contract and uploaded CPU, memory and disk batches, with the backend
+  on another subnet of the same network; on-device health detection
+  ran. That was before the device had MQTT switched on. **MQTT has not
+  been run on a physical board yet.** Firmware with MQTT builds for
+  `rpi3a`, and it is the code that runs in QEMU, but nobody has watched
+  a board connect to a broker.
 * Every other target in the table in step 9b: `mix firmware` builds
   an image. None of them has been booted with it. Wired Ethernet in
   particular is the configuration Nerves generates, not something
   tried here.
-* `qemu_aarch64`: the firmware boots in QEMU and the device starts
-  (the project's QEMU tests pass). It has not talked to a backend
-  from there.
-
-MQTT (device shadow and commands) is left out here. It needs a broker
-and the `emqtt` client in the device project, and that has not been
-run on a board yet. The device runs without it and logs that shadow
-and commands are off.
 
 ## What you need
 
@@ -53,41 +60,57 @@ For a board, also:
 * A network that both the board and your machine are on, with a route
   to the internet: the board sets its clock over NTP before it can
   enroll. Wired Ethernet where the board has it, otherwise WiFi.
-* TCP port 4443 open on your machine's firewall for that network.
-  Nothing else has to be reachable from the device.
+* TCP ports 4443 (enrollment, contract, telemetry) and 8883 (MQTT)
+  open on your machine's firewall for that network. Nothing else has
+  to be reachable from the device.
+
+For the QEMU virtual machine instead of a board: `qemu-system-aarch64`
+(the `qemu-system-arm` package on Debian and Ubuntu), `fwup`,
+`squashfs-tools` and the SSH key. No card, no network setup.
 
 All commands in one part of this guide are meant for the same
 terminal, so the `export`s stay in effect.
 
 ## Part 1: the backend
 
-### 1. Postgres and ClickHouse
+### 1. Postgres, ClickHouse and an MQTT broker
 
-The compose file in this repository starts both. The ports below are
-deliberately not the defaults, so they cannot collide with a Postgres
-or ClickHouse you already run.
+The compose files in this repository start all three. The database
+ports below are deliberately not the defaults, so they cannot collide
+with a Postgres or ClickHouse you already run.
 
 ```sh
 git clone https://github.com/soot-iot/soot.git
 export SOOT_E2E_POSTGRES_PORT=56432 SOOT_E2E_CH_HTTP_PORT=58123 SOOT_E2E_CH_TCP_PORT=59000
-docker compose -p soot -f soot/scripts/docker-compose.base.yml up -d --wait
+export SOOT_E2E_MQTTS_BIND=$SERVER_IP
+docker compose -p soot -f soot/scripts/docker-compose.base.yml \
+    -f soot/scripts/docker-compose.mosquitto.yml up -d --wait
 ```
+
+The broker is Mosquitto, with two listeners: 8883 on `SERVER_IP` for
+devices, which will require a client certificate, and 1883 on loopback
+for the backend, by password. As started here it lets nobody in; step
+5 gives it its configuration. (EMQX works as well and can check more;
+the "MQTT broker" section of the [README](../README.md) has both.)
 
 This Postgres keeps its data in memory: stopping the container
 discards it, and you start again from step 3. Fine for a trial.
 
-Tell the backend where ClickHouse is (keep these exported whenever you
+Tell the backend where everything is (keep these exported whenever you
 run a `mix` command in `my_iot`):
 
 ```sh
 export SOOT_CH_URL=http://localhost:58123
 export SOOT_CH_USER=soot SOOT_CH_PASSWORD=soot SOOT_CH_DATABASE=telemetry
+export SOOT_BROKER_HOST=$SERVER_IP            # the broker address devices are told
+export SOOT_MQTT_URL=mqtt://localhost:1883    # the backend's own connection to the broker
+export SOOT_MQTT_PASSWORD=backend-secret      # its password there; your choice
 ```
 
 ### 2. Generate the backend
 
 ```sh
-mix archive.install hex igniter_new
+mix archive.install hex igniter_new      # each asks before it installs; answer Y
 mix archive.install hex phx_new
 
 mix igniter.new my_iot --with phx.new \
@@ -128,7 +151,8 @@ certificate, its key, and a single-use enrollment token.
 
 `mix ash_pki.init` made a server certificate for `localhost`, which a
 device connecting to `SERVER_IP` would reject. Issue one for
-`SERVER_IP`:
+`SERVER_IP`. The backend's device listener and, in this guide, the
+broker both present it:
 
 ```sh
 mix ash_pki.gen.cert --issuer intermediate --template server \
@@ -147,7 +171,7 @@ openssl x509 -in priv/pki/device_listener.cert.pem -noout -ext subjectAltName
 (With a host name instead of an address, use `--san dns:<name>` and
 that name in every URL below.)
 
-### 5. Telemetry tables, a rollup, and the contract
+### 5. Telemetry tables, a rollup, the contract, the broker
 
 ```sh
 mix soot_telemetry.migrate         # ClickHouse tables, one per telemetry stream
@@ -168,8 +192,49 @@ into the table `segment_cpu_five_minute_v1`). It prints `created table
 and view over telemetry_cpu`; run again, it prints `up to date`.
 
 The contract is what a device fetches after enrolling: which
-telemetry streams exist and what their columns are. The task prints
-the streams and MQTT declarations it found in the project.
+telemetry streams exist and what their columns are, where the broker
+is (`SOOT_BROKER_HOST`, port 8883), and the MQTT topics of the shadow
+and the commands the project declares (`lib/my_iot/devices/`). The
+task prints the streams and MQTT declarations it found.
+
+**The broker.** Its configuration comes from the same declarations:
+
+```sh
+mix soot.broker.gen_config --out priv/broker/mosquitto --mosquitto-only \
+    --backend-user backend --broker-dir /mosquitto/config/soot \
+    --backend-listener 1883 --persistence-dir /mosquitto/data \
+    --server-cert priv/pki/device_listener_chain.pem \
+    --server-key priv/pki/device_listener.key.pem
+
+docker cp priv/broker/mosquitto/. soot_e2e_mosquitto:/mosquitto/config/soot
+docker exec soot_e2e_mosquitto mosquitto_passwd -b -c \
+    /mosquitto/config/soot/mosquitto.passwd backend "$SOOT_MQTT_PASSWORD"
+docker restart soot_e2e_mosquitto
+```
+
+The task writes a directory with everything Mosquitto needs:
+`mosquitto.conf`, the access control list `mosquitto.acl`, the CA
+certificates a client certificate must come from, and the server
+certificate and key from step 4. The next two commands copy it into
+the container and create the backend's user there; the restart makes
+Mosquitto run that configuration.
+
+What it enforces: on 8883 a client needs a certificate from your CA,
+and a device reaches only the topics that carry its own device id (its
+shadow, its commands), for which the ACL takes the device id from the
+certificate. The user `backend` on 1883 may use every topic. What
+Mosquitto cannot do is ask the backend whether a device is still
+welcome; see step 10 on quarantine.
+
+Check that the broker presents the certificate and accepts one from
+your CA. This must print `Verify return code: 0 (ok)`:
+
+```sh
+D=priv/pki/devices/DEMO-0001
+openssl s_client -connect $SERVER_IP:8883 -CAfile priv/pki/root_ca.pem \
+    -cert $D/bootstrap.cert.pem -key $D/bootstrap.key.pem \
+    -verify_return_error </dev/null 2>/dev/null | grep "Verify return code"
+```
 
 ### 6. Start it
 
@@ -178,6 +243,11 @@ SOOT_TLS_CERT=priv/pki/device_listener_chain.pem \
 SOOT_TLS_KEY=priv/pki/device_listener.key.pem \
 mix phx.server
 ```
+
+The log must show `MyIot.Mqtt: connected to the MQTT broker` within a
+few seconds: the backend's own connection, as the user `backend` from
+step 5. Without it, see "The backend is not on the broker" under
+Troubleshooting.
 
 Two listeners are now up:
 
@@ -272,10 +342,16 @@ export MY_DEVICE_CONTRACT_URL=https://$SERVER_IP:4443/.well-known/soot/contract
 export SOOT_ENROLLMENT_TOKEN=$(cat ../my_iot/priv/pki/devices/$DEVICE/enrollment_token)
 ```
 
-Now either run the device on this machine (9a) or build firmware for a
-board (9b). 9a needs no hardware and takes a minute, so it is also a
-quick way to find out whether the backend is set up right before you
-wait for a firmware build.
+MQTT needs no setting. The device learns the broker's address from
+the contract and connects as itself: its device id as client id, the
+certificate enrollment issued it. (`MY_DEVICE_MQTT=false` builds a
+device without MQTT; its shadow and commands then do not run.)
+
+Now run the device on this machine (9a), build firmware for a board
+(9b), or boot the firmware in a virtual machine (9c). 9a needs no
+hardware and takes a minute, so it is also a quick way to find out
+whether the backend is set up right before you wait for a firmware
+build. Each of the three uses up one demo device.
 
 ### 9a. Run it on this machine
 
@@ -301,9 +377,11 @@ MyDevice.Device.start_link(
 )
 ```
 
-It enrolls and fetches the contract within a few seconds. Leave the
-session open and go to step 10; the calls listed there under "On the
-device" work in this session.
+It enrolls, fetches the contract and connects to the broker within a
+few seconds; the session prints `soot_device_protocol enrolled: ...`
+and `soot_device_protocol mqtt: connected to <SERVER_IP>:8883`. Leave
+the session open and go to step 10; the calls listed there under "On
+the device" work in this session.
 
 The operational certificate and the device's stored metrics are in
 `host_data/`. With that directory in place, the same two commands
@@ -384,12 +462,37 @@ A board that does not boot from a microSD card (a PC, a BeagleBone
 set to boot from its eMMC) takes the same image another way; its
 system's documentation says how.
 
+### 9c. Boot the firmware in QEMU
+
+The `qemu_aarch64` target is the same firmware for a virtual machine:
+no board, no card, no network to set up. QEMU's user-mode network
+gives the VM a route to `SERVER_IP` and to the internet.
+
+```sh
+export MIX_TARGET=qemu_aarch64
+mix deps.get
+mix firmware
+mix nerves.gen.qemu
+```
+
+`mix nerves.gen.qemu` writes the firmware to a disk image
+(`virtual-disk.img`) and prints a `qemu-system-aarch64` command. Run
+that command in this directory. The terminal becomes the device's
+console and ends at an `iex` prompt after about ten seconds; from
+another terminal, `ssh -p 10022 localhost` gives you a second one.
+Ctrl-A, then X, stops the VM.
+
+The VM keeps its identity in the disk image: start the same command
+again and it carries on as the same device. `mix nerves.gen.qemu`
+writes a fresh image, which needs the next demo device.
+
 ### 10. Watch it arrive
 
 A board joins the network, sets its clock over NTP, enrolls, fetches
-the contract, and starts sampling. The CPU and memory streams upload
-every five minutes, the disk stream every fifteen, so allow six or
-seven minutes after boot (or after the call in step 9a).
+the contract, connects to the broker and starts sampling. The CPU and
+memory streams upload every five minutes at the latest, the disk
+stream every fifteen, so allow six or seven minutes after boot (or
+after the call in step 9a). Enrollment and MQTT take seconds.
 
 On your machine, in `my_iot`:
 
@@ -397,6 +500,10 @@ On your machine, in `my_iot`:
 # enrolled? state goes from bootstrapped to operational
 PGPASSWORD=postgres psql -h 127.0.0.1 -p 56432 -U postgres -d my_iot_dev \
     -c "select serial, state from devices order by serial"
+
+# on MQTT? "reported" fills in when the device connects to the broker
+PGPASSWORD=postgres psql -h 127.0.0.1 -p 56432 -U postgres -d my_iot_dev \
+    -c "select d.serial, s.desired, s.reported from device_shadows s join devices d on d.id = s.device_id order by d.serial"
 
 # telemetry
 ch() { curl -s "http://localhost:58123/?user=soot&password=soot&database=telemetry" --data-binary "$1"; }
@@ -441,10 +548,27 @@ as in step 6:
   its name opens a chart per metric (average, 95th percentile, sample
   count) in the segment's own five-minute buckets.
 
-Without a broker (this guide leaves MQTT out) the shadow panel on the
-device's page says that the backend has no MQTT connection: a desired
-value you set there is stored but not delivered, and the `ping` button
-is disabled.
+**Shadow and commands.** The shadow panel on the device's page is the
+MQTT side. Its badge reads "MQTT connected" (that is the backend's
+connection), and once the device is on the broker the table shows what
+it reported: `firmware_version` and `uptime_s`, which it sends again
+every minute, and `identify`.
+
+* Type `true` into the field next to `identify` and press Set. The
+  page says "Desired identify set to true." and the row reads
+  "differs" until the device has applied the value and reported it
+  back, which takes a second or two; the page reads again every five
+  seconds, and the row then says "in sync". `MyDevice.Device.handle_identify/2` in
+  `lib/my_device/device.ex` is where the device decides what to do
+  with it.
+* Press "Send ping". The device answers through
+  `MyDevice.Device.handle_ping/2` and the page says
+  `Command ping answered: "pong"`. For a device that is not connected
+  it says, five seconds later, `No answer to ping within 5.0 s: the
+  device is offline or does not handle the command.`
+
+A desired value set while the device is away is kept and reaches it
+when it connects.
 
 The device's page is also where you act on it. Quarantine makes the
 backend refuse its uploads (`403 device_not_operational`) until you
@@ -454,17 +578,39 @@ good, and asks first. On the telemetry page, Pause makes the backend refuse uplo
 that one stream until you press Resume. The device keeps what it could
 not deliver and sends it once it is let in again.
 
+Quarantine does not take the device off this broker. Mosquitto checks
+the certificate and nothing else, so a quarantined device stays
+connected and still answers `ping`; what the backend does is refuse
+its uploads and stop storing what it reports on its shadow. EMQX asks
+the backend at every connect and refuses a quarantined or retired
+device; with Mosquitto you would give the broker the CA's revocation
+list (`crlfile`). The "MQTT broker" section
+of the [README](../README.md) lists what each broker enforces.
+
 On the device (`ssh nerves.local` or the address your router gave the
 board; the `iex` session of step 9a):
 
 ```elixir
+MyDevice.Device.mqtt_connected?()           # true once it is on the broker
+MyDevice.Device.shadow()                    # what it has reported
 MyDevice.Device.health()                    # on-device anomaly detection status
 Mobius.info()                               # the metrics stored on the device
 MyDevice.Device.report_weather(21.5, 40.0)  # one row on the immediate stream
 ```
 
-The last line uploads at once rather than in a batch; the row is in
+`shadow()` returns for example `{:ok, %{"firmware_version" => "0.1.0",
+"identify" => true, "uptime_s" => 68}}`: the same values as the
+"Reported" column in the admin UI.
+
+`report_weather` uploads at once rather than in a batch; the row is in
 `telemetry_outdoor_temperature` a moment later.
+
+The broker being away does not hold anything else up. The device
+enrolls, fetches the contract and uploads without it, logs
+`mqtt connect failed: :econnrefused` and tries again with growing
+pauses of up to five minutes; when the broker is back it connects,
+reports its shadow and asks for the desired state. To not wait for the
+next attempt: `SootDeviceProtocol.MQTT.Client.reconnect(MyDevice.Device.Runtime.MQTT)`.
 
 `health()` watches three measurements of the BEAM itself: memory,
 process count and run queue. Each needs 60 one-minute windows without a
@@ -504,6 +650,62 @@ the device's log. On the host it is printed in the `iex` session.
   is set. `NervesTime.synchronized?()` must be `true`; it needs to
   reach an NTP server.
 
+**Telemetry arrives but the shadow panel shows nothing reported.**
+The device is not on the broker. `MyDevice.Device.mqtt_connected?()`
+is `false`, and its log says why:
+
+* `mqtt connect failed: :econnrefused`, repeating: nothing listens
+  where the device connects. The broker is not running (`docker ps`);
+  it was started without `SOOT_E2E_MQTTS_BIND=$SERVER_IP` and so
+  listens on loopback only (step 1; `docker port soot_e2e_mosquitto`
+  shows where); the firewall blocks 8883; or the contract names
+  another address, `localhost` if `SOOT_BROKER_HOST` was not exported
+  when you ran `mix soot.contracts.build`
+  (`cat priv/contracts/current/broker.json`). For the last, export it
+  and run `mix soot.contracts.build --signing-ca intermediate` again;
+  the device picks up a new contract within five minutes.
+* `mqtt: no broker to connect to; the contract bundle names none (yet)`
+  once, right after enrolling, is normal: the contract arrives a moment
+  later. If it repeats, the device has no contract; look for a contract
+  error above it.
+
+The device retries by itself; you do not need to restart it.
+
+**The backend is not on the broker.** The shadow panel's badge reads
+"MQTT not connected", and Set stores a value without delivering it.
+
+* No `MyIot.Mqtt` line in the server's log at all: `SOOT_MQTT_URL`
+  was not exported when the server started (step 1).
+* `MyIot.Mqtt: no MQTT broker connection (:econnrefused); retrying
+  every 5000 ms`: the broker is not running, or step 5's
+  `docker restart` did not bring it up. `docker logs soot_e2e_mosquitto`
+  says what it stopped at.
+* The same line with `{:not_authorized, %{}}`: `SOOT_MQTT_PASSWORD` is
+  not the password `mosquitto_passwd` was given in step 5. Run that
+  command and the `docker restart` again, or start the server with the
+  right one.
+
+The backend keeps trying; it connects without a restart once the
+broker lets it in.
+
+**The device uploaded until it was restarted, and nothing since.** The
+firmware was built with a `soot_device_protocol` from before
+mid-December 2026, which lost the contract over a restart. In the
+device project run `mix deps.update soot_device soot_device_protocol`,
+then `mix firmware` and `mix upload` (or `mix burn`) again.
+
+**Every upload fails and the backend logs `clickhouse_insert_failed`.**
+The backend project locked `ch` 0.10 with a `soot_telemetry` from
+before it (projects generated between 11 and 14 December 2026). In
+`my_iot`: `mix deps.update soot_telemetry`, and restart the server.
+
+**The firmware in QEMU cannot reach the backend, although step 9a
+could.** If your machine's own network is `10.0.2.x` (it is itself a
+virtual machine, for instance), `SERVER_IP` collides with the network
+QEMU gives its guest, whose own address is `10.0.2.15`. Use another
+address of your machine for `SERVER_IP` (the Docker bridge's, say,
+`ip -4 addr show docker0`), from step 4 on.
+
 **The board does not get on the network.** `VintageNet.info` on the
 board lists each interface and its state. Without a network you reach
 its console on HDMI, a serial port or the USB link, depending on the
@@ -537,11 +739,19 @@ hand as `bootstrap.pem`, `bootstrap.key` and `trust.pem`.
 the enrollment token are compiled into the firmware. Change them, then
 `mix firmware` and `mix burn` (or `mix upload` over SSH) again.
 
+**A device project from before MQTT was on by default.** Its
+`config/config.exs` reads `System.get_env("MY_DEVICE_MQTT", "false")`.
+Run `mix deps.update soot_device soot_device_protocol` (the MQTT
+client now comes with them; remove `{:emqtt, ...}` from `mix.exs` if
+you added it), change that `"false"` to `"true"`, and build the
+firmware again.
+
 **Starting over.** Remove the containers with
-`docker compose -p soot -f soot/scripts/docker-compose.base.yml down -v`,
+`docker compose -p soot -f soot/scripts/docker-compose.base.yml -f soot/scripts/docker-compose.mosquitto.yml down -v`,
 delete the `my_iot` directory, and begin again at step 1. A device
 that has already enrolled keeps its identity on its data partition, so
-burn the card again as well; for the host run, delete `host_data/`.
+burn the card again as well; for the host run, delete `host_data/`;
+for QEMU, `mix nerves.gen.qemu` writes a fresh disk image.
 
 ## Where to go from here
 
@@ -562,10 +772,23 @@ burn the card again as well; for the host run, delete `host_data/`.
   runs the stream and the segment migration in one go. The
   [`soot_segments` README](https://github.com/soot-iot/soot_segments)
   has the DSL and what the backfill guarantees.
+* Shadow and commands. On the device they are the `shadow` and
+  `commands` blocks of `lib/my_device/device.ex`: an `on_change`
+  handler per desired attribute, `report` for what the device tells
+  the backend, `handle` per command. The declarations they answer to
+  are on the backend, `lib/my_iot/devices/device_shadow.ex` and
+  `device_commands.ex`; the device takes topics, QoS and payload
+  formats from the contract. After changing a declaration, repeat step
+  5 from `mix soot.contracts.build` on. From code, the backend sets a
+  desired state with `SootCore.Shadows.put_desired/3` and sends a
+  command with `MyIot.Mqtt.send_command/3`; the "MQTT broker" section
+  of the [README](../README.md) has both, what each broker enforces,
+  and the EMQX setup.
 * `mix test` in `my_device` runs the generated host tests against an
-  in-process backend. The project also has a `qemu_aarch64` target and
-  tests that boot the firmware in QEMU, without a board:
+  in-process backend. The project also has tests that boot the
+  `qemu_aarch64` firmware in QEMU without a backend:
   `MIX_TARGET=qemu_aarch64 MIX_ENV=test mix firmware`, then
   `mix test --include qemu`.
-* MQTT, device shadow and commands: the "MQTT broker" section of the
-  [README](../README.md).
+* `scripts/integration_e2e.sh` in this repository does this guide
+  unattended, against Mosquitto or EMQX: backend, broker, a host-run
+  device, then the firmware in QEMU (stage `qemu-flow`).
