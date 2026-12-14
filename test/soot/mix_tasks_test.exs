@@ -59,6 +59,59 @@ defmodule Soot.MixTasksTest do
       refute emqx =~ ~s|{allow, {username,|
     end
 
+    test "--broker-dir, --server-cert and --server-key make --out the broker's directory" do
+      out = Path.join(@tmp, "mosquitto")
+      pki = Path.join(@tmp, "pki")
+      File.mkdir_p!(pki)
+      File.write!(Path.join(pki, "ca.pem"), "CA")
+      File.write!(Path.join(pki, "chain.pem"), "CHAIN")
+      File.write!(Path.join(pki, "key.pem"), "KEY")
+
+      gen_config(out, [
+        "--mosquitto-only",
+        "--resource",
+        @shadow,
+        "--broker-dir",
+        "/mosquitto/config/soot",
+        "--backend-listener",
+        "1883",
+        "--persistence-dir",
+        "/mosquitto/data",
+        "--ca",
+        Path.join(pki, "ca.pem"),
+        "--server-cert",
+        Path.join(pki, "chain.pem"),
+        "--server-key",
+        Path.join(pki, "key.pem")
+      ])
+
+      conf = settings(Path.join(out, "mosquitto.conf"))
+      assert "cafile /mosquitto/config/soot/ca.pem" in conf
+      assert "certfile /mosquitto/config/soot/server.pem" in conf
+      assert "keyfile /mosquitto/config/soot/server.key" in conf
+      assert "acl_file /mosquitto/config/soot/mosquitto.acl" in conf
+      assert "password_file /mosquitto/config/soot/mosquitto.passwd" in conf
+      assert "listener 1883" in conf
+      assert "persistence_location /mosquitto/data/" in conf
+
+      assert File.read!(Path.join(out, "ca.pem")) == "CA"
+      assert File.read!(Path.join(out, "server.pem")) == "CHAIN"
+      assert File.read!(Path.join(out, "server.key")) == "KEY"
+      assert File.read!(Path.join(out, ".gitignore")) =~ "server.key"
+      assert File.exists?(Path.join(out, "mosquitto.acl"))
+      refute File.exists?(Path.join(out, "emqx_acl.conf"))
+
+      assert_raise Mix.Error, ~r/must be given together/, fn ->
+        gen_config(out, ["--resource", @shadow, "--server-cert", Path.join(pki, "chain.pem")])
+      end
+    end
+
+    test "without --resource and without MQTT resources in the project's domains it says so" do
+      assert_raise Mix.Error, ~r/no resource with an MQTT declaration/, fn ->
+        gen_config(Path.join(@tmp, "none"), [])
+      end
+    end
+
     test "--identity credentials binds username and client id and writes no mosquitto.conf" do
       out = Path.join(@tmp, "broker_credentials")
 

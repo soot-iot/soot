@@ -53,12 +53,11 @@ takes it to the point where a device can enroll and upload telemetry.
 [`scripts/integration_e2e.sh`](scripts/integration_e2e.sh) runs exactly
 these commands in CI.
 
-You need Elixir 1.18 or later (CI uses 1.20.5 on OTP 29) and, for the
-MQTT client's NIF (`emqtt` builds `quicer` from source), `cmake` and a
-C toolchain (GCC 13 works, GCC 15 does not build it yet). Reachable
-from your machine: Postgres (the generated `config/dev.exs`
+You need Elixir 1.18 or later (CI uses 1.20.5 on OTP 29). The MQTT
+client (`emqtt`) is built without its QUIC transport, so there is no
+NIF to compile. Reachable from your machine: Postgres (the generated `config/dev.exs`
 expects `postgres:postgres@localhost:5432`), ClickHouse (HTTP on 8123)
-and, for MQTT, Mosquitto or EMQX. `docker compose -f
+and an MQTT broker, Mosquitto or EMQX. `docker compose -f
 scripts/docker-compose.base.yml -f scripts/docker-compose.emqx.yml up
 -d --wait` from a checkout of this repository starts all three the way
 the integration test uses them; that ClickHouse has its own user and
@@ -248,6 +247,15 @@ device id and nothing else (the example shadow and command are
 backend's own connection needs. By default they take the device id
 from the certificate's common name (`--identity certificate`).
 
+Without `--resource` the task takes every resource of the project's
+domains that carries an MQTT declaration. For a Mosquitto that reads
+its files from a directory of its own (a container), `--broker-dir`,
+`--server-cert` and `--server-key` make `--out` that directory,
+complete with `mosquitto.conf`, the ACL, the CA certificates and the
+server certificate; [docs/FIRST-DEVICE.md](docs/FIRST-DEVICE.md) step 5
+uses it that way, and `mix help soot.broker.gen_config` has the
+options.
+
 **2. Authentication: binding username and client id to the
 certificate.** The rules are only as good as this step.
 
@@ -380,14 +388,14 @@ SKIP_FIRMWARE=1 ./scripts/integration_e2e.sh all
 | `broker-setup` | the broker takes the generated configuration. EMQX: `emqx ctl conf load` of `emqx_auth.hocon` (mutual TLS listener trusting the fleet's CA), `ash_mqtt.push.emqx_auth` pointing at the running backend's `/broker/auth`, `soot.broker.push_emqx`, the backend's user in the built-in database. Mosquitto: the generated `mosquitto.conf` and ACL. Then the backend, started before the broker would let it in, connects by itself |
 | `device-flow` | `soot_device_protocol`, started as one supervisor: enrolls with a seeded bootstrap certificate and token; verifies the contract bundle; its certificate's CRL distribution point serves a CRL; uploads an immediate stream and a Mobius-backed batch stream with its Arrow encoder and the rows are read back from ClickHouse; the generated cpu segment has rolled up every row of `telemetry_cpu`; connects to the broker the bundle names with its operational certificate; its shadow report lands in `device_shadows` in Postgres; a desired state set with `SootCore.Shadows.put_desired` as the seeded admin reaches it, and the delta while it has not applied it; it answers a `ping` sent with `MyIot.Mqtt.send_command`; the token cannot be reused. A second enrolled device's certificate: on EMQX refused under the first device's client id, under another tenant's username, and (a bootstrap certificate) altogether, and as itself confined to its own topics; on Mosquitto admitted under any client id but blocked from every topic that does not carry its own device id. Then the backend is restarted: a device that lost its sequence counters has its next row stored once, above the earlier high-water mark; shadow state is still there and commands work again; finally the signed-in admin's `/admin/telemetry` shows the uploaded rows with the device's serial and a chart with something drawn, `/admin/devices/<id>` shows the device operational with its certificate, ingest sessions, charts, controls and its shadow as the device reported it (with the backend connected to the broker), and `/admin/segments/cpu_five_minute` charts the rollup |
 | `gen-device` | the device Quickstart below, and the generated device project's host tests |
-| `build-firmware` | `mix firmware` for `qemu_aarch64` |
+| `build-firmware` | a demo device's credentials and the backend's address go into the device project as [docs/FIRST-DEVICE.md](docs/FIRST-DEVICE.md) says; `mix firmware` for `qemu_aarch64`; the release holds `emqtt` and no `quicer` |
+| `qemu-flow` | that firmware, booted in QEMU (`mix nerves.gen.qemu`), with the generated `soot_device` module: enrolls, connects to the broker over mutual TLS with its operational certificate, its shadow report (`firmware_version`, `uptime_s`) reaches the backend, a desired `identify` set on the backend is applied and reported back, `ping` is answered, an immediate row arrives in ClickHouse; killed seconds after enrolling and started again it is the same device, connected, uploading and answering, and its first cpu batch arrives; on EMQX a quarantined device is refused by the broker and admitted again once released |
 
-Not covered: the firmware is built but not booted; the device in
-`device-flow` is the protocol library driven by a script, not the
-`soot_device` DSL module the device project generates (that one is
-tested against an in-process backend in its own suite); an action
-served by the backend over MQTT, CBOR payloads, certificate renewal,
-a revoked certificate at the broker, and more than one backend node.
+Not covered: a physical board; the admin UI's shadow controls (the
+stage calls what they call); a broker that is away when the device
+boots or restarts under it (run by hand, see the guide); an action
+served by the backend over MQTT, CBOR payloads, certificate renewal, a
+revoked certificate at the broker, and more than one backend node.
 
 Each stage can be run on its own, in order. Generated projects are
 left in `/tmp/soot_e2e/{my_iot,my_device}`.
@@ -399,15 +407,17 @@ left in `/tmp/soot_e2e/{my_iot,my_device}`.
 | `SOOT_E2E_REF` | `main` | git ref of `soot` to install |
 | `SOOT_E2E_SOOT_SOURCE` | | igniter source instead, e.g. `path:/abs/checkout` for unpushed changes |
 | `SOOT_DEVICE_E2E_REF`, `SOOT_DEVICE_PROTOCOL_E2E_REF` | `main` | git refs of the device libraries |
-| `SKIP_FIRMWARE` | | `1` skips `gen-device` and `build-firmware` |
+| `SKIP_FIRMWARE` | | `1` skips `gen-device`, `build-firmware` and `qemu-flow` |
+| `SKIP_QEMU` | | `1` skips `qemu-flow` (it needs `qemu-system-aarch64`) |
 | `SOOT_E2E_KEEP_TMP` | | `1` keeps the working directory on `teardown` |
-| `SOOT_E2E_POSTGRES_PORT`, `_CH_HTTP_PORT`, `_CH_TCP_PORT`, `_MQTT_PORT`, `_MQTTS_PORT`, `_EMQX_DASH_PORT`, `_BACKEND_PORT`, `_DEVICE_PORT` | 5432, 8123, 9000, 1883, 8883, 18083, 4000, 4443 | host ports; `setup` refuses to start on a port that is in use |
+| `SOOT_E2E_POSTGRES_PORT`, `_CH_HTTP_PORT`, `_CH_TCP_PORT`, `_MQTT_PORT`, `_MQTTS_PORT`, `_EMQX_DASH_PORT`, `_BACKEND_PORT`, `_DEVICE_PORT`, `_QEMU_SSH_PORT` | 5432, 8123, 9000, 1883, 8883, 18083, 4000, 4443, 10022 | host ports; `setup` refuses to start on a port that is in use |
 
 ## Device-side Quickstart (Nerves)
 
-For a complete walkthrough, backend on your own machine and one device
-enrolling with it and uploading telemetry (a Nerves board, or a
-process on the same machine if you have no hardware), see
+For a complete walkthrough, backend and broker on your own machine and
+one device enrolling with it, uploading telemetry and on MQTT with its
+shadow and a command (a Nerves board, the firmware in QEMU, or a
+process on the same machine), see
 [docs/FIRST-DEVICE.md](docs/FIRST-DEVICE.md).
 
 ```sh
@@ -428,9 +438,10 @@ mix firmware                       # a cold build downloads the Nerves system
 `soot_device.install` generates the device module (identity, a shadow
 with `identify`, a `ping` command, the example telemetry streams: the
 counterparts of what `mix soot.install --example` declares in the
-backend) and wires it into the supervision tree. MQTT is off until the
-device's `:mqtt` config is set and `{:emqtt, "~> 1.16"}` is in its
-deps. See the
+backend) and wires it into the supervision tree. MQTT is on: the device
+connects to the broker the contract names, with the certificate
+enrollment issued it, and the MQTT client comes with the library (no
+NIF, nothing to add). See the
 [`soot_device` README](https://github.com/soot-iot/soot_device) for the
 DSL and for how to point it at a backend.
 

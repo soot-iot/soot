@@ -19,11 +19,15 @@ stream as Arrow with the rows read back from ClickHouse, connecting to
 the broker with its operational certificate, and the shadow and
 command assertions of §5 over MQTT; what a second device's
 certificate can and cannot do on each broker; a backend restart; the
-device Quickstart and a `qemu_aarch64` firmware build.
+device Quickstart, a `qemu_aarch64` firmware build with a demo
+device's credentials, and that firmware booted in QEMU against the
+same backend and broker (stage `qemu-flow`: enrollment, MQTT over
+mutual TLS, shadow report, a desired state applied and reported back,
+`ping`, telemetry in ClickHouse, a restart of the VM, and on EMQX a
+quarantined device refused by the broker).
 
-Planned (this document describes it as the target): a QEMU-booted
-device as the driver of the assertions (§4.8; the firmware is built
-but not booted) and a contract change picked up by a running device.
+Planned (this document describes it as the target): a contract change
+picked up by a running device.
 The commands in §4 and the phase notes in §9 are the original sketch
 (the `SOOT_BROKER_*` connection settings named there became
 `SOOT_MQTT_*` for the backend's connection and `SOOT_BROKER_HOST` /

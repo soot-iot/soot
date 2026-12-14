@@ -131,9 +131,9 @@ shadow for a sensor that has no settable state).
 
 Wrapper around an MQTT 5 client behind a transport behaviour. The
 real transport is `:emqtt` (the same client `ash_mqtt`'s runtime uses
-on the backend), an *optional* dependency because it builds the
-`quicer` NIF; `MQTT.Transport.Test` is an in-memory transport for
-host tests.
+on the backend), a dependency of `soot_device_protocol`, built without
+its QUIC transport and so without the `quicer` NIF;
+`MQTT.Transport.Test` is an in-memory transport for host tests.
 
 The client connects as the enrolled device and none of that is an
 option: MQTT 5, the operational certificate and key from storage
@@ -561,9 +561,9 @@ broker the contract bundle names, as itself (§5.1), and `shadow`,
 formats the bundle declares; a `handle` or `on_change` is matched by
 name. An optional `mqtt do host ...; port ...; tls ...;
 trust_pem_path ... end` block overrides the bundle's broker, and
-`mqtt: false` at start leaves MQTT out. A device that uses MQTT adds
-`{:emqtt, "~> 1.16"}` to its own dependencies; `soot_device` does not
-pull the NIF in.
+`mqtt: false` at start leaves MQTT out. The MQTT client (`emqtt`) comes
+with `soot_device_protocol`, built without its QUIC transport, so there
+is no NIF in the firmware and nothing for a device project to add.
 
 `constant field, value` sets a fixed column of a stream;
 `max_age:` on a `:last_value` metric says how long a reported value
@@ -695,7 +695,7 @@ The dependencies the two libraries actually carry:
 | `:mobius`               | on-device store for sensor data and metrics         | pure Elixir; GitHub `main` |
 | `:arrow`                | Arrow IPC stream encoding for ingest batches        | pure Elixir; GitHub `main` (0.2 line) |
 | `:mobius_smarts`        | health detection over Mobius history (`soot_device` only) | brings `nx` on its pure-Elixir binary backend |
-| `:emqtt`                | MQTT 5 client                                       | optional; builds the `quicer` NIF |
+| `:emqtt`                | MQTT 5 client                                       | built without QUIC (`BUILD_WITHOUT_QUIC`); the `quicer` NIF is fetched but not compiled |
 | `:httpc` (OTP `inets`)  | HTTPS client for enroll, bundle fetch and ingest    | default `HTTPClient` implementation; the behaviour is swappable |
 | `:x509`                 | cert + CSR ops                                      | already used backend-side |
 | `:telemetry`, `:telemetry_metrics` | event emission and metric definitions    | per §10.1 |

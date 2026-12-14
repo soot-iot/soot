@@ -36,12 +36,20 @@
 #                  the device's page
 #   gen-device     mix igniter.new my_device --with nerves.new
 #                  --install soot_device@..., then its host test suite
-#   build-firmware MIX_TARGET=qemu_aarch64 mix firmware
+#   build-firmware a demo device's credentials and the backend's
+#                  address go into the project the way docs/FIRST-DEVICE.md
+#                  says, then MIX_TARGET=qemu_aarch64 mix firmware
+#   qemu-flow      boot that firmware in QEMU (user-mode networking, the
+#                  host is 10.0.2.2) against the running backend and
+#                  broker: it enrolls, connects to the broker with its
+#                  operational certificate, reports its shadow, applies a
+#                  desired state, answers ping, uploads telemetry; after
+#                  losing power it carries on as the same device; on EMQX
+#                  a quarantined device is refused by the broker
 #   stop-backend   stop the background backend
 #   teardown       docker compose down -v, remove the working directory
 #
-# What is not covered: the firmware is built but not booted (see
-# docs/INTEGRATION-SPEC.md).
+# What is not covered: a physical board (see docs/INTEGRATION-SPEC.md).
 #
 # Environment (all optional):
 #
@@ -53,12 +61,14 @@
 #   SOOT_DEVICE_E2E_REF   git ref of soot_device. Default main
 #   SOOT_DEVICE_PROTOCOL_E2E_REF  git ref of soot_device_protocol used by
 #                         the device-flow stage. Default main
-#   SKIP_FIRMWARE         1 skips gen-device and build-firmware in `all`
+#   SKIP_FIRMWARE         1 skips gen-device, build-firmware and qemu-flow in `all`
+#   SKIP_QEMU             1 skips qemu-flow in `all` (no qemu-system-aarch64)
 #   SOOT_E2E_KEEP_TMP     1 keeps the working directory on teardown
 #   SOOT_E2E_*_PORT       host ports: POSTGRES (5432), CH_HTTP (8123),
 #                         CH_TCP (9000), MQTT (1883, the backend's
 #                         listener), MQTTS (8883, the devices'),
-#                         EMQX_DASH (18083), BACKEND (4000), DEVICE (4443)
+#                         EMQX_DASH (18083), BACKEND (4000), DEVICE (4443),
+#                         QEMU_SSH (10022, the VM's SSH port on loopback)
 
 set -euo pipefail
 
@@ -69,6 +79,16 @@ BACKEND_DIR="$TMP/my_iot"
 DEVICE_DIR="$TMP/my_device"
 BACKEND_PIDFILE="$TMP/backend.pid"
 BACKEND_LOG="$TMP/backend.log"
+QEMU_PIDFILE="$TMP/qemu.pid"
+QEMU_LOG="$TMP/qemu.log"
+# How a QEMU guest with user-mode networking reaches this machine's
+# loopback interface. The device listener's and the broker's
+# certificates name it next to localhost.
+QEMU_HOST=10.0.2.2
+# The demo device the firmware is built for (the device-flow stage
+# enrolls DEMO-0001 and DEMO-0002 and borrows DEMO-0003's bootstrap
+# certificate).
+QEMU_SERIAL="${SOOT_E2E_QEMU_SERIAL:-DEMO-0005}"
 
 BROKER="${SOOT_E2E_BROKER:-emqx}"
 
@@ -89,6 +109,7 @@ export SOOT_E2E_CH_HTTP_PORT="${SOOT_E2E_CH_HTTP_PORT:-8123}"
 export SOOT_E2E_CH_TCP_PORT="${SOOT_E2E_CH_TCP_PORT:-9000}"
 export SOOT_E2E_BACKEND_PORT="${SOOT_E2E_BACKEND_PORT:-4000}"
 export SOOT_E2E_DEVICE_PORT="${SOOT_E2E_DEVICE_PORT:-4443}"
+export SOOT_E2E_QEMU_SSH_PORT="${SOOT_E2E_QEMU_SSH_PORT:-10022}"
 
 # ClickHouse user and database as provisioned by docker-compose.base.yml.
 CH_USER=soot
@@ -307,11 +328,21 @@ stage_seed() {
   mix soot_segments.migrate | grep -q "up to date" \
     || fail "a second mix soot_segments.migrate did not report the segment as up to date"
 
+  # The device listener's certificate, as in docs/FIRST-DEVICE.md step
+  # 4: for the address devices connect to. Here that is localhost for
+  # the host-run device and $QEMU_HOST for the firmware in QEMU.
+  log "mix ash_pki.gen.cert: server certificate for the device listener (localhost, $QEMU_HOST)"
+  mix ash_pki.gen.cert --issuer intermediate --template server --name device_listener \
+      --subject "/CN=localhost" --san dns:localhost --san "ip:$QEMU_HOST" --out priv/pki
+  cat priv/pki/device_listener.cert.pem priv/pki/intermediate_ca.pem > priv/pki/device_listener_chain.pem
+  git check-ignore -q priv/pki/device_listener.key.pem || fail "git does not ignore priv/pki/device_listener.key.pem"
+
   # Devices verify the broker's certificate against the name the
-  # contract bundle gives them, so it is issued for exactly that name.
-  log "mix ash_pki.gen.cert: server certificate for the broker ($SOOT_BROKER_HOST)"
+  # contract bundle gives them, so it is issued for exactly that name
+  # (and for the address the QEMU firmware overrides it with).
+  log "mix ash_pki.gen.cert: server certificate for the broker ($SOOT_BROKER_HOST, $QEMU_HOST)"
   mix ash_pki.gen.cert --issuer intermediate --template server --name broker \
-      --subject "/CN=$SOOT_BROKER_HOST" --san "dns:$SOOT_BROKER_HOST" --out priv/broker/certs
+      --subject "/CN=$SOOT_BROKER_HOST" --san "dns:$SOOT_BROKER_HOST" --san "ip:$QEMU_HOST" --out priv/broker/certs
 
   log "mix soot.contracts.build"
   # No --stream / --mqtt: the task bundles the configured streams and
@@ -326,12 +357,27 @@ stage_seed() {
   grep -q '"ping"' priv/contracts/current/commands.json \
     || fail "the contract bundle's commands.json does not hold the ping command"
 
-  log "mix soot.broker.gen_config"
-  # shellcheck disable=SC2046
-  mix soot.broker.gen_config --out priv/broker $(mqtt_args --resource) --backend-user "$BACKEND_USER" \
-      --ca-file "$BROKER_ETC/ca.pem" --cert-file "$BROKER_ETC/server.pem" --key-file "$BROKER_ETC/server.key" \
-      --acl-file "$BROKER_ETC/mosquitto.acl" --password-file "$BROKER_ETC/mosquitto.passwd" \
-      --backend-listener 1883 --persistence-dir /mosquitto/data
+  if [[ "$BROKER" == mosquitto ]]; then
+    # The command of docs/FIRST-DEVICE.md step 5: no --resource (the
+    # task takes the MQTT resources of the application's domains), and
+    # the directory it writes is the one the broker gets.
+    log "mix soot.broker.gen_config (a directory for Mosquitto)"
+    mix soot.broker.gen_config --out priv/broker/mosquitto --mosquitto-only \
+        --backend-user "$BACKEND_USER" --broker-dir "$BROKER_ETC" \
+        --backend-listener 1883 --persistence-dir /mosquitto/data \
+        --server-cert priv/pki/device_listener_chain.pem \
+        --server-key priv/pki/device_listener.key.pem
+    for file in mosquitto.conf mosquitto.acl ca.pem server.pem server.key; do
+      [[ -s "priv/broker/mosquitto/$file" ]] || fail "mix soot.broker.gen_config wrote no priv/broker/mosquitto/$file"
+    done
+    grep -q 'shadow/reported' priv/broker/mosquitto/mosquitto.acl \
+      || fail "the Mosquitto ACL rendered without --resource does not cover the shadow"
+    git check-ignore -q priv/broker/mosquitto/server.key || fail "git does not ignore priv/broker/mosquitto/server.key"
+  else
+    log "mix soot.broker.gen_config"
+    # shellcheck disable=SC2046
+    mix soot.broker.gen_config --out priv/broker $(mqtt_args --resource) --backend-user "$BACKEND_USER" --emqx-only
+  fi
 
   if [[ "$BROKER" == emqx ]]; then
     log "mix ash_mqtt.gen.emqx_auth (authenticator -> $BROKER_AUTH_URL)"
@@ -378,6 +424,8 @@ stage_start_backend() {
   # which is what a Mosquitto deployment needs.
   log "mix phx.server (node $BACKEND_NODE, http :$SOOT_E2E_BACKEND_PORT, device https :$SOOT_E2E_DEVICE_PORT)"
   PORT="$SOOT_E2E_BACKEND_PORT" \
+  SOOT_TLS_CERT=priv/pki/device_listener_chain.pem \
+  SOOT_TLS_KEY=priv/pki/device_listener.key.pem \
   SOOT_MQTT_URL="mqtt://localhost:$SOOT_E2E_MQTT_PORT" \
   SOOT_MQTT_USERNAME="$BACKEND_USER" \
   SOOT_MQTT_PASSWORD="$BACKEND_PASSWORD" \
@@ -498,19 +546,19 @@ stage_broker_setup() {
   log "=== broker-setup ($BROKER) ==="
   cd "$BACKEND_DIR"
 
-  # What the broker needs on its disk: the CA certificates client
-  # certificates are verified against, its own certificate (with the
-  # intermediate, so clients can build the chain) and key.
   local stage="$TMP/broker/soot" code
-  rm -rf "$stage"
-  mkdir -p "$stage"
-  cp priv/pki/trust_bundle.pem "$stage/ca.pem"
-  # (`mix ash_pki.gen.cert` ends the file without a newline.)
-  { cat priv/broker/certs/broker.cert.pem; echo; cat priv/pki/intermediate_ca.pem; } > "$stage/server.pem"
-  cp priv/broker/certs/broker.key.pem "$stage/server.key"
 
   case "$BROKER" in
     emqx)
+      # What the broker needs on its disk: the CA certificates client
+      # certificates are verified against, its own certificate (with the
+      # intermediate, so clients can build the chain) and key.
+      rm -rf "$stage"
+      mkdir -p "$stage"
+      cp priv/pki/trust_bundle.pem "$stage/ca.pem"
+      # (`mix ash_pki.gen.cert` ends the file without a newline.)
+      { cat priv/broker/certs/broker.cert.pem; echo; cat priv/pki/intermediate_ca.pem; } > "$stage/server.pem"
+      cp priv/broker/certs/broker.key.pem "$stage/server.key"
       cp priv/broker/emqx_auth.hocon "$stage/"
       # The broker runs as an unprivileged user inside the container.
       chmod 0755 "$stage"
@@ -548,13 +596,13 @@ stage_broker_setup() {
         || fail "EMQX ssl:default listener does not require a client certificate"
       ;;
     mosquitto)
-      cp priv/broker/mosquitto.conf priv/broker/mosquitto.acl "$stage/"
-      # The backend's user, in the password file mosquitto.conf names.
-      docker run --rm "${MOSQUITTO_IMAGE:-eclipse-mosquitto:2.1.4-alpine}" sh -c \
-        "mosquitto_passwd -b -c /tmp/passwd '$BACKEND_USER' '$BACKEND_PASSWORD' >/dev/null 2>&1 && cat /tmp/passwd" \
-        > "$stage/mosquitto.passwd"
-      [[ -s "$stage/mosquitto.passwd" ]] || fail "could not create the Mosquitto password file"
-      docker cp "$stage/." "$BROKER_CONTAINER:$BROKER_ETC"
+      # docs/FIRST-DEVICE.md step 5: the generated directory goes into
+      # the container, the backend's user into the password file
+      # mosquitto.conf names.
+      docker cp priv/broker/mosquitto/. "$BROKER_CONTAINER:$BROKER_ETC"
+      docker exec "$BROKER_CONTAINER" mosquitto_passwd -b -c "$BROKER_ETC/mosquitto.passwd" \
+          "$BACKEND_USER" "$BACKEND_PASSWORD" \
+        || fail "could not create the Mosquitto password file"
 
       log "restarting Mosquitto with the generated mosquitto.conf"
       docker restart "$BROKER_CONTAINER" >/dev/null
@@ -746,18 +794,243 @@ stage_gen_device() {
 }
 
 # --------------------------------------------------------------------
-# build-firmware
+# build-firmware: docs/FIRST-DEVICE.md steps 7 and 8, then the firmware
 # --------------------------------------------------------------------
 stage_build_firmware() {
   log "=== build-firmware ==="
   cd "$DEVICE_DIR"
+
+  local pki="$BACKEND_DIR/priv/pki" creds="$BACKEND_DIR/priv/pki/devices/$QEMU_SERIAL"
+  [[ -s "$creds/enrollment_token" ]] || fail "no enrollment material for $QEMU_SERIAL in $creds (run the seed stage first)"
+
+  # Step 7: the device's bootstrap credentials and the backend's CA
+  # certificates go into the firmware.
+  log "mix soot_device.install: bootstrap credentials of $QEMU_SERIAL and the backend's CA certificates"
+  rm -rf rootfs_overlay/etc/soot
+  cat "$pki/root_ca.pem" "$pki/intermediate_ca.pem" > trust.pem
+  mix soot_device.install --yes \
+      --bootstrap-cert "$creds/bootstrap.cert.pem" \
+      --bootstrap-key "$creds/bootstrap.key.pem" \
+      --trust-pem trust.pem
+  for file in bootstrap.pem bootstrap.key trust.pem; do
+    [[ -s "rootfs_overlay/etc/soot/$file" ]] || fail "mix soot_device.install did not write rootfs_overlay/etc/soot/$file"
+  done
+
+  # Step 8: where the backend is, as the VM sees it. The contract
+  # bundle names the broker as localhost (right for the host-run
+  # device); for the VM the address is overridden.
+  export MY_DEVICE_SERIAL="$QEMU_SERIAL"
+  export MY_DEVICE_ENROLL_URL="https://$QEMU_HOST:$SOOT_E2E_DEVICE_PORT/enroll"
+  export MY_DEVICE_CONTRACT_URL="https://$QEMU_HOST:$SOOT_E2E_DEVICE_PORT/.well-known/soot/contract"
+  export MY_DEVICE_MQTT_HOST="$QEMU_HOST"
+  SOOT_ENROLLMENT_TOKEN="$(cat "$creds/enrollment_token")"
+  export SOOT_ENROLLMENT_TOKEN
 
   export MIX_TARGET=qemu_aarch64
   log "MIX_TARGET=qemu_aarch64 mix deps.get"
   mix deps.get
   log "MIX_TARGET=qemu_aarch64 mix firmware (a cold build downloads the Nerves system)"
   mix firmware
+
+  # MQTT is part of every device: the client is in the firmware, and
+  # the QUIC NIF its package lists is not.
+  ls _build/qemu_aarch64_dev/rel/my_device/lib | grep -q '^emqtt-' \
+    || fail "the firmware's release does not contain emqtt"
+  if ls _build/qemu_aarch64_dev/rel/my_device/lib | grep -q '^quicer-'; then
+    fail "the firmware's release contains the quicer NIF"
+  fi
   unset MIX_TARGET
+}
+
+# --------------------------------------------------------------------
+# qemu-flow: the firmware, booted, against backend and broker
+# --------------------------------------------------------------------
+
+# Evaluate Elixir on the device over SSH (the firmware carries the
+# public keys in ~/.ssh) and print the result.
+device_eval() {
+  ssh -p "$SOOT_E2E_QEMU_SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=5 localhost "$1" 2>/dev/null
+}
+
+# wait_until <seconds> <command...>: poll once a second.
+wait_until() {
+  local seconds="$1"
+  shift
+  for _ in $(seq 1 "$seconds"); do
+    if "$@"; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+device_says()        { [[ "$(device_eval "$1" | tail -1)" == "$2" ]]; }
+device_connected()   { device_says 'MyDevice.Device.mqtt_connected?()' true; }
+device_up()          { device_says ':up' ':up'; }
+psql_is()            { [[ "$(psql_value "$1")" == "$2" ]]; }
+clickhouse_at_least() { [[ "$(clickhouse_client -q "$1" 2>/dev/null || echo 0)" -ge "$2" ]]; }
+
+qemu_log_tail() {
+  log "device log:"
+  device_eval 'for %{message: m, level: l} <- RingLogger.get(), s = IO.chardata_to_string(m), s =~ ~r/soot|mqtt|enroll|contract/i, do: IO.puts("#{l} #{String.slice(s, 0, 300)}")' >&2 || true
+  log "QEMU console:"
+  tail -40 "$QEMU_LOG" >&2 || true
+}
+
+qemu_fail() { qemu_log_tail; stop_qemu; fail "$@"; }
+
+stop_qemu() {
+  local pid
+  if [[ -f "$QEMU_PIDFILE" ]]; then
+    pid="$(cat "$QEMU_PIDFILE")"
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -9 "$pid" 2>/dev/null || true
+    rm -f "$QEMU_PIDFILE"
+  fi
+}
+
+# Boot the disk image the way `mix nerves.gen.qemu` prints it.
+boot_qemu() {
+  local command="$1"
+  if (echo > "/dev/tcp/127.0.0.1/$SOOT_E2E_QEMU_SSH_PORT") 2>/dev/null; then
+    fail "port $SOOT_E2E_QEMU_SSH_PORT (the VM's SSH) already in use; export SOOT_E2E_QEMU_SSH_PORT=<free port> and re-run"
+  fi
+
+  # The subshell becomes QEMU (exec all the way down), so the recorded
+  # pid is QEMU's.
+  ( cd "$DEVICE_DIR" && exec nohup bash -c "exec $command" < /dev/null >> "$QEMU_LOG" 2>&1 ) &
+  echo $! > "$QEMU_PIDFILE"
+  wait_until 180 device_up || qemu_fail "the firmware did not answer on SSH port $SOOT_E2E_QEMU_SSH_PORT within 180s"
+}
+
+# Run in the backend as the seeded administrator, with `device` bound
+# to the QEMU device's record.
+backend_as_admin() {
+  backend_eval "(fn ->
+    require Ash.Query
+    admin = MyIot.Accounts.User |> Ash.Query.filter(email == \"admin@example.com\") |> Ash.read_one!(authorize?: false)
+    device = SootCore.device() |> Ash.Query.filter(serial == \"$QEMU_SERIAL\") |> Ash.read_one!(authorize?: false)
+    _ = admin
+    $1
+  end).()"
+}
+
+stage_qemu_flow() {
+  log "=== qemu-flow ($QEMU_SERIAL, backend and broker at $QEMU_HOST) ==="
+  command -v qemu-system-aarch64 >/dev/null || fail "missing tool: qemu-system-aarch64"
+  cd "$DEVICE_DIR"
+
+  local command device_id reported
+  stop_qemu
+  : > "$QEMU_LOG"
+
+  # What docs/FIRST-DEVICE.md says to do without a board: write the
+  # firmware to a disk image and take the QEMU command line from the
+  # task.
+  log "MIX_TARGET=qemu_aarch64 mix nerves.gen.qemu"
+  MIX_TARGET=qemu_aarch64 mix nerves.gen.qemu > "$TMP/gen_qemu.log" 2>&1 \
+    || { cat "$TMP/gen_qemu.log" >&2; fail "mix nerves.gen.qemu failed"; }
+  command="$(sed -n '/^Command:$/,$p' "$TMP/gen_qemu.log" | tail -n +2 | tr -s ' \n' ' ')"
+  [[ "$command" == qemu-system-aarch64* ]] \
+    || { cat "$TMP/gen_qemu.log" >&2; fail "mix nerves.gen.qemu printed no qemu-system-aarch64 command"; }
+  command="${command/127.0.0.1:10022-:22/127.0.0.1:$SOOT_E2E_QEMU_SSH_PORT-:22}"
+
+  psql_is "SELECT state FROM devices WHERE serial = '$QEMU_SERIAL'" bootstrapped \
+    || fail "$QEMU_SERIAL is not waiting for its enrollment: its token has been used"
+
+  log "booting the firmware in QEMU"
+  boot_qemu "$command"
+
+  # Enrolled, with the certificate the backend issued.
+  wait_until 120 psql_is "SELECT state FROM devices WHERE serial = '$QEMU_SERIAL'" operational \
+    || qemu_fail "$QEMU_SERIAL did not become operational within 120s of booting"
+  wait_until 30 device_says 'SootDeviceProtocol.Enrollment.enrolled?(MyDevice.Device.Runtime.Enrollment)' true \
+    || qemu_fail "the backend has $QEMU_SERIAL as operational but the device does not hold an identity"
+  device_id="$(psql_value "SELECT id FROM devices WHERE serial = '$QEMU_SERIAL'")"
+  log "the firmware enrolled as $QEMU_SERIAL ($device_id)"
+
+  # Connected to the broker as itself, and its shadow report arrived.
+  wait_until 120 device_connected \
+    || qemu_fail "the device did not connect to the broker within 120s"
+  wait_until 60 psql_is "SELECT s.reported->>'firmware_version' FROM device_shadows s WHERE s.device_id = '$device_id'" 0.1.0 \
+    || qemu_fail "the backend's shadow of $QEMU_SERIAL does not hold the firmware_version the device reports"
+  reported="$(psql_value "SELECT s.reported->>'uptime_s' FROM device_shadows s WHERE s.device_id = '$device_id'")"
+  [[ "$reported" =~ ^[0-9]+$ ]] || qemu_fail "the backend's shadow of $QEMU_SERIAL holds no uptime_s (got '$reported')"
+  log "connected to the broker over mTLS; the backend holds its reported shadow (firmware_version 0.1.0, uptime_s $reported)"
+
+  # A desired state set on the backend reaches the device, the handler
+  # accepts it, and it comes back as reported.
+  backend_as_admin 'SootCore.Shadows.put_desired(device.id, %{"identify" => true}, actor: admin) |> elem(0)' | grep -q '^:ok$' \
+    || qemu_fail "SootCore.Shadows.put_desired for $QEMU_SERIAL failed"
+  wait_until 60 psql_is "SELECT s.reported->>'identify' FROM device_shadows s WHERE s.device_id = '$device_id'" true \
+    || qemu_fail "the device did not report the desired identify=true back"
+  device_eval 'MyDevice.Device.shadow()' | grep -q '"identify" => true' \
+    || qemu_fail "MyDevice.Device.shadow() on the device does not hold identify => true"
+  log "desired identify=true was applied by the device and reported back"
+
+  # The declared command, answered by the generated handler.
+  [[ "$(backend_as_admin 'MyIot.Mqtt.send_command(MyIot.Devices.DeviceCommands, :ping, device)' | tail -1)" == '{:ok, "pong"}' ]] \
+    || qemu_fail "the device did not answer ping with pong"
+  log "ping answered: pong"
+
+  # Telemetry: a row on the immediate stream arrives at once.
+  device_eval 'MyDevice.Device.report_weather(21.5, 40.0)' | grep -q '{:ok, ' \
+    || qemu_fail "MyDevice.Device.report_weather/2 failed on the device"
+  wait_until 60 clickhouse_at_least "SELECT count() FROM telemetry_outdoor_temperature WHERE device_id = '$device_id' AND celsius = 21.5" 1 \
+    || qemu_fail "the row reported on the immediate stream did not arrive in ClickHouse"
+  log "ClickHouse holds the device's immediate row"
+
+  # The power goes, well within a minute of enrolling (QEMU is killed,
+  # the guest gets no chance to flush anything). It comes back as the
+  # same device: no second enrollment, which its used-up token would
+  # not allow anyway; with its contract; on the broker; uploading.
+  log "cutting the VM's power and starting it again"
+  stop_qemu
+  boot_qemu "$command"
+  wait_until 30 device_says 'SootDeviceProtocol.Enrollment.enrolled?(MyDevice.Device.Runtime.Enrollment)' true \
+    || qemu_fail "after losing power the device has no identity (and its enrollment token is used up)"
+  wait_until 120 device_connected \
+    || qemu_fail "after a restart the device did not connect to the broker within 120s"
+  device_eval 'MyDevice.Device.shadow()' | grep -q '"identify" => true' \
+    || qemu_fail "after a restart the device's shadow no longer holds identify => true"
+  device_eval 'MyDevice.Device.report_weather(22.5, 41.0)' | grep -q '{:ok, ' \
+    || qemu_fail "MyDevice.Device.report_weather/2 failed after the restart"
+  wait_until 60 clickhouse_at_least "SELECT count() FROM telemetry_outdoor_temperature WHERE device_id = '$device_id' AND celsius = 22.5" 1 \
+    || qemu_fail "after a restart the device's immediate row did not arrive in ClickHouse (it must keep its contract across a restart)"
+  [[ "$(backend_as_admin 'MyIot.Mqtt.send_command(MyIot.Devices.DeviceCommands, :ping, device)' | tail -1)" == '{:ok, "pong"}' ]] \
+    || qemu_fail "after a restart the device did not answer ping"
+  log "after losing power: the same device, connected, uploading, answering ping"
+
+  # The batch streams (sampled into Mobius, uploaded every five
+  # minutes) with their first upload.
+  wait_until 420 clickhouse_at_least "SELECT count() FROM telemetry_cpu WHERE device_id = '$device_id'" 1 \
+    || qemu_fail "no cpu batch of $QEMU_SERIAL arrived in ClickHouse within seven minutes"
+  log "ClickHouse holds $(clickhouse_client -q "SELECT count() FROM telemetry_cpu WHERE device_id = '$device_id'") cpu row(s) of the device"
+
+  # A quarantined device. EMQX asks the backend at every connect, so it
+  # is refused; Mosquitto cannot ask (see the README) and is not tested
+  # for it.
+  if [[ "$BROKER" == emqx ]]; then
+    backend_as_admin 'SootCore.device().quarantine(device, actor: admin) |> elem(0)' | grep -q '^:ok$' \
+      || qemu_fail "could not quarantine $QEMU_SERIAL"
+    device_eval 'SootDeviceProtocol.MQTT.Client.reconnect(MyDevice.Device.Runtime.MQTT)' >/dev/null || true
+    sleep 5
+    if device_connected; then
+      qemu_fail "a quarantined device is connected to EMQX after reconnecting"
+    fi
+    backend_as_admin 'SootCore.device().unquarantine(device, actor: admin) |> elem(0)' | grep -q '^:ok$' \
+      || qemu_fail "could not release $QEMU_SERIAL from quarantine"
+    device_eval 'SootDeviceProtocol.MQTT.Client.reconnect(MyDevice.Device.Runtime.MQTT)' >/dev/null || true
+    wait_until 120 device_connected \
+      || qemu_fail "the device did not get back onto the broker after being released from quarantine"
+    log "EMQX refused the device while it was quarantined and admitted it again afterwards"
+  fi
+
+  stop_qemu
 }
 
 # --------------------------------------------------------------------
@@ -767,6 +1040,7 @@ stage_teardown() {
   log "=== teardown ==="
 
   stage_stop_backend
+  stop_qemu
   docker compose "${COMPOSE_ARGS[@]}" down -v --remove-orphans 2>/dev/null || true
 
   if [[ -d "$TMP" && "${SOOT_E2E_KEEP_TMP:-0}" != "1" ]]; then
@@ -789,6 +1063,12 @@ stage_all() {
   else
     stage_gen_device
     stage_build_firmware
+
+    if [[ "${SKIP_QEMU:-0}" == "1" ]]; then
+      log "SKIP_QEMU=1: skipping qemu-flow"
+    else
+      stage_qemu_flow
+    fi
   fi
 
   stage_stop_backend
@@ -805,6 +1085,7 @@ case "${1:-all}" in
   device-flow)    stage_device_flow ;;
   gen-device)     stage_gen_device ;;
   build-firmware) stage_build_firmware ;;
+  qemu-flow)      stage_qemu_flow ;;
   teardown)       stage_teardown ;;
   all)            stage_all ;;
   *)
@@ -812,7 +1093,8 @@ case "${1:-all}" in
 unknown stage: $1
 
 Stages: setup gen-backend seed backend-tests start-backend broker-setup
-        device-flow gen-device build-firmware stop-backend teardown all
+        device-flow gen-device build-firmware qemu-flow stop-backend
+        teardown all
 USAGE
     exit 2
     ;;

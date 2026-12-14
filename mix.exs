@@ -1,3 +1,10 @@
+# emqtt (the MQTT client behind Soot.MQTT) is built without its QUIC
+# transport, which nothing here uses: QUIC is the `quicer` NIF, built
+# from C with cmake, which fails with GCC 15. emqtt's build reads this
+# variable; Mix loads this file before it compiles any dependency of a
+# project that has soot among them. See the `:quicer` entry in deps/0.
+System.put_env("BUILD_WITHOUT_QUIC", "1")
+
 defmodule Soot.MixProject do
   use Mix.Project
 
@@ -87,14 +94,17 @@ defmodule Soot.MixProject do
       {:soot_contracts, github: "soot-iot/soot_contracts", branch: "main", override: true},
       {:soot_admin, github: "soot-iot/soot_admin", branch: "main", override: true},
       # The MQTT client behind `Soot.MQTT` (`AshMqtt.Runtime.Transport.EMQTT`);
-      # optional in ash_mqtt. Its `quicer` dependency is a NIF built
-      # with cmake.
-      # emqtt 1.16.2 (the latest) requires quicer 0.2.15 exactly, so
-      # quicer stays there although 0.4.x exists. Held back through
-      # soot_admin (reasons in its mix.exs): assent 0.2.13 and
-      # bcrypt_elixir 3.3.2 by ash_authentication 4.15, gettext 1.0.2 by
-      # cinder 0.18.1.
+      # optional in ash_mqtt. Pure Erlang as built here (see the top of
+      # this file).
+      # Held back through soot_admin (reasons in its mix.exs): assent
+      # 0.2.13 and bcrypt_elixir 3.3.2 by ash_authentication 4.15,
+      # gettext 1.0.2 by cinder 0.18.1.
       {:emqtt, "~> 1.16"},
+      # emqtt's Hex package always lists quicer, the NIF of its QUIC
+      # transport (1.16.2 wants 0.2.15 exactly). Mix therefore fetches
+      # it, but it is neither compiled nor shipped: emqtt built with
+      # BUILD_WITHOUT_QUIC does not refer to it.
+      {:quicer, "0.2.15", override: true, compile: false, app: false, runtime: false},
       {:igniter, "~> 0.9", optional: true},
       # `mix soot.seed --demo` generates device keys and CSRs.
       {:x509, "~> 0.9"},

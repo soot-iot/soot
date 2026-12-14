@@ -7,9 +7,9 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
   enrollment gave them.
 
       mix soot.broker.gen_config \\
-            --out priv/broker \\
-            --resource MyApp.Devices.DeviceShadow \\
-            --resource MyApp.Devices.DeviceCommands \\
+            [--out priv/broker] \\
+            [--resource MyApp.Devices.DeviceShadow \\
+             --resource MyApp.Devices.DeviceCommands] \\
             [--backend-user backend] \\
             [--identity certificate|credentials] [--omit-unenforceable] \\
             [--mosquitto-only | --emqx-only] \\
@@ -19,9 +19,18 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
              --key-file priv/pki/server_key.pem \\
              --acl-file priv/broker/mosquitto.acl \\
              --password-file priv/broker/mosquitto.passwd \\
-             --backend-listener "1883 127.0.0.1"]
+             --backend-listener "1883 127.0.0.1" \\
+             --persistence-dir priv/broker/mosquitto-data] \\
+            [--broker-dir /mosquitto/config/soot \\
+             --server-cert priv/pki/server_chain.pem \\
+             --server-key priv/pki/server_key.pem \\
+             --ca priv/pki/trust_bundle.pem]
 
-  Written to `--out`:
+  Without `--resource` the task takes every resource of the project's
+  Ash domains that carries an MQTT declaration, which is also what
+  `mix soot.contracts.build` puts into the contract bundle.
+
+  Written to `--out` (default `priv/broker`):
 
     * `mosquitto.acl`: the ACL file (`AshMqtt.BrokerConfig.Mosquitto`).
     * `mosquitto.conf` (with `--identity certificate` only): the
@@ -64,6 +73,31 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
       vouches for both by other means; no `mosquitto.conf` is written.
 
   Pass `--mosquitto-only` or `--emqx-only` to render just one set.
+
+  ## A directory to hand to Mosquitto
+
+  A broker in a container reads its files from a directory of its own.
+  `--broker-dir <dir>` names that directory as the broker sees it and
+  makes it the default of the five path options: `<dir>/ca.pem`,
+  `<dir>/server.pem`, `<dir>/server.key`, `<dir>/mosquitto.acl` and
+  `<dir>/mosquitto.passwd`. `--server-cert` and `--server-key` (given
+  together) copy the broker's certificate chain and key into `--out`
+  as `server.pem` and `server.key`, and the CA certificates client
+  certificates are verified against (`--ca`, default
+  `priv/pki/trust_bundle.pem`) as `ca.pem`, and a `.gitignore` there
+  keeps the key out of git. `--out` then holds everything the broker
+  needs except the password file:
+
+      mix soot.broker.gen_config --out priv/broker/mosquitto --mosquitto-only \\
+          --backend-user backend --broker-dir /mosquitto/config/soot \\
+          --backend-listener 1883 --persistence-dir /mosquitto/data \\
+          --server-cert priv/pki/server_chain.pem --server-key priv/pki/server_key.pem
+      docker cp priv/broker/mosquitto/. <container>:/mosquitto/config/soot
+      docker exec <container> mosquitto_passwd -b -c \\
+          /mosquitto/config/soot/mosquitto.passwd backend <password>
+
+  The server certificate has to name the address devices connect to
+  (`SOOT_BROKER_HOST`, which the contract bundle tells them).
   """
 
   use Mix.Task
@@ -83,7 +117,11 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
     acl_file: :string,
     password_file: :string,
     backend_listener: :string,
-    persistence_dir: :string
+    persistence_dir: :string,
+    broker_dir: :string,
+    server_cert: :string,
+    server_key: :string,
+    ca: :string
   ]
 
   @impl Mix.Task
@@ -97,12 +135,8 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
 
     {opts, _} = OptionParser.parse!(args, strict: @switches)
 
-    out = Keyword.fetch!(opts, :out)
-    resources = opts |> Keyword.get_values(:resource) |> Enum.map(&load_module/1)
-
-    if resources == [] do
-      Mix.raise("at least one --resource <module> is required")
-    end
+    out = Keyword.get(opts, :out, "priv/broker")
+    resources = resources(opts)
 
     only = mode(opts)
     identity = identity(opts)
@@ -121,6 +155,84 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
     rescue
       e in ArgumentError -> Mix.raise(Exception.message(e))
     end
+
+    copy_broker_material(out, opts)
+  end
+
+  # The resources named with `--resource`, or else every resource of
+  # the project's Ash domains that carries an MQTT declaration (what
+  # `mix soot.contracts.build` bundles).
+  defp resources(opts) do
+    case Keyword.get_values(opts, :resource) do
+      [] ->
+        case discover_resources() do
+          [] ->
+            Mix.raise("""
+            no resource with an MQTT declaration in the project's Ash domains \
+            (config :#{Mix.Project.config()[:app]}, :ash_domains); name them with --resource <module>
+            """)
+
+          found ->
+            Mix.shell().info("    resources: #{Enum.map_join(found, ", ", &inspect/1)}")
+            found
+        end
+
+      names ->
+        Enum.map(names, &load_module/1)
+    end
+  end
+
+  defp discover_resources do
+    app = Mix.Project.config()[:app]
+
+    for domain <- Application.get_env(app, :ash_domains, []),
+        resource <- Ash.Domain.Info.resources(domain),
+        extensions = Spark.extensions(resource),
+        AshMqtt.Resource in extensions or AshMqtt.Shadow in extensions,
+        uniq: true,
+        do: resource
+  end
+
+  # `--server-cert` / `--server-key`: the broker's certificate chain,
+  # its key and the CA certificates, copied next to the rendered files.
+  defp copy_broker_material(out, opts) do
+    case {opts[:server_cert], opts[:server_key]} do
+      {nil, nil} ->
+        :ok
+
+      {cert, key} when is_binary(cert) and is_binary(key) ->
+        ca = Keyword.get(opts, :ca, "priv/pki/trust_bundle.pem")
+
+        Enum.each(
+          [{ca, "ca.pem"}, {cert, "server.pem"}, {key, "server.key"}],
+          &copy_into(out, &1)
+        )
+
+        File.chmod!(Path.join(out, "server.key"), 0o600)
+        ignore_secrets(out)
+
+      _ ->
+        Mix.raise("--server-cert and --server-key must be given together")
+    end
+  end
+
+  defp copy_into(out, {source, name}) do
+    if !File.regular?(source), do: Mix.raise("cannot read #{source}")
+    target = Path.join(out, name)
+    File.cp!(source, target)
+    Mix.shell().info("    wrote #{target} (from #{source})")
+  end
+
+  # The key (and a password file kept next to it) stay out of git.
+  defp ignore_secrets(out) do
+    ignore = Path.join(out, ".gitignore")
+
+    if !File.exists?(ignore) do
+      File.write!(ignore, "server.key\nmosquitto.passwd\n")
+      Mix.shell().info("    wrote #{ignore}")
+    end
+
+    :ok
   end
 
   defp identity(opts) do
@@ -162,12 +274,26 @@ defmodule Mix.Tasks.Soot.Broker.GenConfig do
       Mix.raise(template_missing_message(template_path, source))
     end
 
+    # Where the broker finds each file: in `--broker-dir` when given.
+    in_broker = fn name, default ->
+      case opts[:broker_dir] do
+        nil -> default
+        dir -> Path.join(dir, name)
+      end
+    end
+
     bindings = [
-      ca_file: Keyword.get(opts, :ca_file, "priv/pki/trust_bundle.pem"),
-      cert_file: Keyword.get(opts, :cert_file, "priv/pki/server_chain.pem"),
-      key_file: Keyword.get(opts, :key_file, "priv/pki/server_key.pem"),
-      acl_file: Keyword.get(opts, :acl_file, acl_path),
-      password_file: Keyword.get(opts, :password_file, Path.join(out, "mosquitto.passwd")),
+      ca_file: Keyword.get(opts, :ca_file, in_broker.("ca.pem", "priv/pki/trust_bundle.pem")),
+      cert_file:
+        Keyword.get(opts, :cert_file, in_broker.("server.pem", "priv/pki/server_chain.pem")),
+      key_file: Keyword.get(opts, :key_file, in_broker.("server.key", "priv/pki/server_key.pem")),
+      acl_file: Keyword.get(opts, :acl_file, in_broker.("mosquitto.acl", acl_path)),
+      password_file:
+        Keyword.get(
+          opts,
+          :password_file,
+          in_broker.("mosquitto.passwd", Path.join(out, "mosquitto.passwd"))
+        ),
       backend_listener: Keyword.get(opts, :backend_listener, "1883 127.0.0.1"),
       # Mosquitto wants the directory with its trailing slash.
       persistence_dir:

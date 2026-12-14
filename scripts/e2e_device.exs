@@ -60,10 +60,24 @@
 
 ref = System.get_env("SOOT_DEVICE_PROTOCOL_E2E_REF", "main")
 
+# Mix.install caches what it built under the dependency list as written
+# here: with a branch name it would go on running the commit it first
+# fetched. So a name is resolved to the commit it stands for now.
+ref =
+  if ref =~ ~r/\A[0-9a-f]{40}\z/ do
+    ref
+  else
+    url = "https://github.com/soot-iot/soot_device_protocol.git"
+
+    case System.cmd("git", ["ls-remote", url, ref], stderr_to_stdout: true) do
+      {out, 0} -> out |> String.split() |> List.first() || ref
+      {_out, _status} -> ref
+    end
+  end
+
 Mix.install([
-  {:soot_device_protocol, github: "soot-iot/soot_device_protocol", ref: ref},
-  # The device's MQTT transport; optional in soot_device_protocol.
-  {:emqtt, "~> 1.16"}
+  # Brings the MQTT client (emqtt, built without QUIC) with it.
+  {:soot_device_protocol, github: "soot-iot/soot_device_protocol", ref: ref}
 ])
 
 defmodule E2E do

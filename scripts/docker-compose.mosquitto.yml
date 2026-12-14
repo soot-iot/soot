@@ -31,7 +31,9 @@ services:
         exec mosquitto -c "$$cfg/mosquitto.conf"
     ports:
       - "127.0.0.1:${SOOT_E2E_MQTT_PORT:-1883}:1883"
-      - "127.0.0.1:${SOOT_E2E_MQTTS_PORT:-8883}:8883"
+      # The devices' listener. On loopback unless SOOT_E2E_MQTTS_BIND says
+      # otherwise (0.0.0.0 for a device elsewhere on the network).
+      - "${SOOT_E2E_MQTTS_BIND:-127.0.0.1}:${SOOT_E2E_MQTTS_PORT:-8883}:8883"
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 1883"]
       interval: 3s

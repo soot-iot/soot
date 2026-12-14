@@ -6,8 +6,9 @@ name: Integration (E2E)
 # the device runtime (soot_device_protocol): enrollment, Arrow
 # telemetry read back from ClickHouse, shadow and command round trips
 # over MQTT with the enrolled certificate, what another device's
-# certificate can and cannot do on the broker, a backend restart, and a
-# Nerves firmware build of the generated device project. See
+# certificate can and cannot do on the broker, a backend restart, a
+# Nerves firmware build of the generated device project, and that
+# firmware booted in QEMU against the same backend and broker. See
 # docs/INTEGRATION-SPEC.md and the README section "Integration test"
 # for what each stage proves.
 #
@@ -33,9 +34,10 @@ concurrency:
 jobs:
   e2e:
     name: E2E (${{ matrix.broker }})
-    # ubuntu-24.04 rather than -latest: dependencies of the generated
-    # projects build C code (the quicer NIF behind emqtt among them)
-    # that does not compile with GCC 15.
+    # ubuntu-24.04 rather than -latest: the image the generated projects
+    # are known to build on. (What did not compile with the GCC 15 of
+    # -latest was emqtt's quicer NIF, which is no longer built; -latest
+    # has not been tried since.)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
@@ -67,7 +69,7 @@ jobs:
           sudo apt-get install -y \
             postgresql-client \
             libmnl-dev libssl-dev automake autoconf build-essential pkg-config cmake \
-            squashfs-tools
+            squashfs-tools qemu-system-arm
 
       - name: Install fwup
         run: |
@@ -137,9 +139,18 @@ jobs:
         if: ${{ !cancelled() && steps.gen_backend.outcome == 'success' }}
         run: ./scripts/integration_e2e.sh gen-device
 
-      - name: build-firmware (qemu_aarch64)
-        if: ${{ !cancelled() && steps.gen_device.outcome == 'success' }}
+      - name: build-firmware (qemu_aarch64, with a demo device's credentials)
+        id: build_firmware
+        if: ${{ !cancelled() && steps.gen_device.outcome == 'success' && steps.seed.outcome == 'success' }}
         run: ./scripts/integration_e2e.sh build-firmware
+
+      - name: qemu-flow (the firmware in QEMU - enroll, MQTT shadow and ping, telemetry, restart)
+        if: ${{ !cancelled() && steps.build_firmware.outcome == 'success' && steps.broker_setup.outcome == 'success' }}
+        run: ./scripts/integration_e2e.sh qemu-flow
+
+      - name: QEMU console
+        if: failure()
+        run: tail -100 /tmp/soot_e2e/qemu.log 2>/dev/null || echo "(no qemu.log)"
 
       - name: Backend log
         if: failure()

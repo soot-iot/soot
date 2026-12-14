@@ -13,8 +13,9 @@ on:
 jobs:
   test:
     name: mix test (Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }})
-    # ubuntu-24.04 rather than -latest: emqtt's quicer NIF builds with
-    # that image's GCC 13 and not with GCC 15.
+    # ubuntu-24.04 rather than -latest: emqtt's quicer NIF, which is no
+    # longer built, did not compile with the GCC 15 of -latest; -latest
+    # has not been tried since.
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
